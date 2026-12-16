@@ -94,6 +94,7 @@ NOTIFY_EMAILS = [x.strip() for x in os.environ.get("NOTIFY_EMAIL", "").split(","
 SCRAPER_URL = os.environ.get("SCRAPER_URL", SCRAPER_URL).strip()
 BASE_URL = os.environ.get("BASE_URL", BASE_URL).rstrip("/")
 MCP_TOKEN = os.environ.get("MCP_TOKEN", "").strip()
+MCP_PUBLIC_HOST = os.environ.get("MCP_PUBLIC_HOST", "").strip().lower()
 LOCAL_STORE_NAME = os.environ.get("LOCAL_STORE_NAME", "All Systems Go Games").strip()
 LOCAL_STORE_BASE = os.environ.get("LOCAL_STORE_BASE", "https://allsystemsgo.games").strip().rstrip("/")
 LOCAL_STORE_MATCH_PERCENT = max(0.0, float(os.environ.get("LOCAL_STORE_MATCH_PERCENT", "5")))
@@ -1680,8 +1681,14 @@ class Handler(BaseHTTPRequestHandler):
         body = page_html(message=message, error=error, csrf=token)
         self._send(code, body, extra_headers=self._cookie_header(token))
 
+    def _request_host(self) -> str:
+        return self.headers.get("Host", "").split(":")[0].strip().lower()
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if self._request_host() == MCP_PUBLIC_HOST and parsed.path not in ("/mcp", "/healthz"):
+            self._send(404, "Not found\n", "text/plain; charset=utf-8")
+            return
         if parsed.path == "/healthz":
             self._send(200, "ok\n", "text/plain; charset=utf-8")
             return
@@ -1725,6 +1732,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
+        if self._request_host() == MCP_PUBLIC_HOST and parsed.path != "/mcp":
+            self._send(404, "Not found\n", "text/plain; charset=utf-8")
+            return
         length = int(self.headers.get("Content-Length") or "0")
         if length > 65536:
             self._send(413, "Payload too large\n", "text/plain; charset=utf-8")
