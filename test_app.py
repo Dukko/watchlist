@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
@@ -75,6 +76,35 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(meta["offers"][0]["price"], 15.83)
         self.assertEqual(meta["offers"][0]["currency"], "USD")
         self.assertEqual(meta["offers"][0]["store"], "Amazon")
+
+    def test_total_price_includes_shipping(self):
+        offer = {"price": 9.19, "shipping_cost": 4.99}
+        self.assertAlmostEqual(app.offer_total(offer), 14.18)
+        rows = app.sort_offers([
+            {"store": "Abe", "price": 9.19, "shipping_cost": 4.99, "availability": "in_stock"},
+            {"store": "Other", "price": 12.50, "availability": "in_stock"},
+        ])
+        self.assertEqual(rows[0]["store"], "Other")
+        self.assertEqual([x["store"] for x in app.sort_offers(rows)], ["Other", "Abe"])
+        abe_fragment = '<a data-csa-c-cost="9.19" data-csa-c-shipping-cost="4.99">x</a>'
+        offers = app.enrich_shipping_from_html(abe_fragment, [{"store": "abebooks", "price": 9.19}], "https://www.abebooks.com/x")
+        self.assertEqual(offers[0]["shipping_cost"], 4.99)
+
+    def test_slickdeals_only_last_7_days(self):
+        rss = """<rss><channel>
+        <item><title>Jaipur old deal</title><link>https://slickdeals.net/f/1</link><pubDate>Wed, 01 Jan 2020 10:00:00 +0000</pubDate></item>
+        <item><title>Jaipur recent deal</title><link>https://slickdeals.net/f/2</link><pubDate>Tue, 15 Dec 2026 10:00:00 +0000</pubDate></item>
+        </channel></rss>"""
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        items = app.slick_parse_rss(rss, ["jaipur"], now=now)
+        self.assertEqual([i["url"] for i in items], ["https://slickdeals.net/f/2"])
+
+    def test_multi_store_title_and_currency_filter(self):
+        self.assertTrue(app.titles_look_same("Kill 6 Billion Demons Book 3", "Kill 6 Billion Demons Book 3: Seeker of Thrones"))
+        self.assertFalse(app.titles_look_same("Kill 6 Billion Demons Book 3", "Kill 6 Billion Demons Book 5"))
+        html = '''<html><head><script type="application/ld+json">{"@type":"Product","name":"Kill 6 Billion Demons Book 3","offers":{"@type":"Offer","price":"16.99","priceCurrency":"EUR","availability":"https://schema.org/InStock"}}</script></head></html>'''
+        self.assertIsNone(app._offer_from_search_html(html, "https://example.com/p", "Kill 6 Billion Demons Book 3", "USD"))
+        self.assertIsNotNone(app._offer_from_search_html(html, "https://example.com/p", "Kill 6 Billion Demons Book 3", "EUR"))
 
 
 def _jsonld_page(price: float, title: str = "Sample Widget") -> str:

@@ -1464,6 +1464,93 @@ def parse_money_text(value) -> tuple[float | None, str | None]:
     return None, None
 
 
+def shipping_cost_from_text(text: str | None) -> float | None:
+    s = html_lib.unescape(str(text or "")).strip().lower()
+    if not s:
+        return None
+    if any(x in s for x in ("weight", "calculated", "varies", "based on", "dependent", "checkout")):
+        return None
+    if re.search(r"(?:over|above|minimum|orders?\s+(?:of|over)|spend)\b[^$£€]*[$£€]\s*\d", s):
+        return None
+    if "free" in s and not re.search(r"[$£€]\s*\d", s):
+        return 0.0
+    m = re.search(r"(?:us\$|ca\$|c\$|au\$|a\$|[$£€])\s*(\d[\d,]*(?:\.\d{1,2})?)", s)
+    if m:
+        try:
+            return float(m.group(1).replace(",", ""))
+        except ValueError:
+            return None
+    return None
+
+
+def offer_total(offer: dict) -> float | None:
+    price = parse_price(offer.get("price"))
+    if price is None:
+        return None
+    ship = offer.get("shipping_cost")
+    if isinstance(ship, (int, float)) and ship >= 0:
+        return float(price) + float(ship)
+    return float(price)
+
+
+def shipping_cost_from_jsonld(details) -> float | None:
+    if details is None:
+        return None
+    nodes = details if isinstance(details, list) else [details]
+    rates: list[float] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        rate = node.get("shippingRate")
+        if isinstance(rate, list):
+            for r in rate:
+                if isinstance(r, dict):
+                    val = parse_price(r.get("value") or r.get("price"))
+                else:
+                    val = parse_price(r)
+                if val is not None:
+                    rates.append(val)
+        elif isinstance(rate, dict):
+            val = parse_price(rate.get("value") or rate.get("price"))
+            if val is not None:
+                rates.append(val)
+        elif rate is not None:
+            val = parse_price(rate)
+            if val is not None:
+                rates.append(val)
+    return min(rates) if rates else None
+
+
+def enrich_shipping_from_html(html: str, offers: list[dict], url: str) -> list[dict]:
+    if not offers:
+        return offers
+    pairs: list[tuple[float, float]] = []
+    for tag in re.findall(r"<[^>]+data-csa-c-shipping-cost=[^>]+>", html, re.I):
+        cost_m = re.search(r'data-csa-c-cost=["\']([^"\']+)', tag, re.I)
+        ship_m = re.search(r'data-csa-c-shipping-cost=["\']([^"\']+)', tag, re.I)
+        if not cost_m or not ship_m:
+            continue
+        try:
+            cost = float(cost_m.group(1).replace(",", "").strip())
+            ship = float(ship_m.group(1).replace(",", "").strip())
+        except ValueError:
+            continue
+        pairs.append((cost, ship))
+    if pairs:
+        for offer in offers:
+            if offer.get("shipping_cost") is not None:
+                continue
+            price = parse_price(offer.get("price"))
+            if price is None:
+                continue
+            matches = [ship for cost, ship in pairs if abs(cost - price) <= 0.015]
+            if matches:
+                ship = min(matches)
+                offer["shipping_cost"] = ship
+                offer["shipping"] = "free shipping" if ship == 0 else f"{ship:.2f} shipping"
+    return offers
+
+
 def extract_dom_title(html: str) -> str | None:
     m = re.search(r'id=["\']productTitle["\'][^>]*>(.*?)</(?:span|h1)>', html, re.I | re.S)
     if m:
@@ -1498,6 +1585,7 @@ def extract_dom_offers(html: str, domain: str, page_url: str) -> list[dict]:
                         "currency": currency or "USD",
                         "availability": availability,
                         "shipping": None,
+                        "shipping_cost": None,
                         "url": page_url,
                     }]
 
@@ -1520,6 +1608,7 @@ def extract_dom_offers(html: str, domain: str, page_url: str) -> list[dict]:
                 "currency": currency or "USD",
                 "availability": availability,
                 "shipping": None,
+                "shipping_cost": None,
                 "url": page_url,
             }]
     return []
@@ -1574,6 +1663,7 @@ def extract_jsonld_offers(html: str, default_store: str, page_url: str) -> tuple
                     "currency": str(offer.get("priceCurrency") or offer.get("currency") or "USD").upper(),
                     "availability": normalize_availability(offer.get("availability")),
                     "shipping": None,
+                    "shipping_cost": shipping_cost_from_jsonld(offer.get("shippingDetails")),
                     "url": url or page_url,
                 })
     return offers, json_title
@@ -1598,10 +1688,12 @@ def extract_metadata(html: str, url: str) -> dict:
                 "currency": str(meta.get("og:price:currency") or meta.get("product:price:currency") or meta.get("pricecurrency") or "USD").upper(),
                 "availability": availability,
                 "shipping": None,
+                "shipping_cost": None,
                 "url": url,
             })
     if not offers:
         offers = extract_dom_offers(html, domain, url)
+    offers = enrich_shipping_from_html(html, offers, url)
     title = json_title or extract_dom_title(html) or clean_title(meta.get("og:title") or meta.get("twitter:title") or meta.get("title") or parser.title)
     canonical = meta.get("og:url") or meta.get("canonical") or url
     return {"title": title, "offers": offers, "canonical": canonical}
@@ -1676,12 +1768,14 @@ def bgo_offers(key: str) -> list[dict]:
             if offer_id
             else None
         )
+        shipping_text = shipping_obj.get("short") or shipping_obj.get("tooltip")
         offers.append({
             "store": str(merchant.get("name") or item.get("merchantSlug") or "Unknown store")[:100],
             "price": price,
             "currency": str(item.get("currency") or "USD").upper(),
             "availability": normalize_availability(item.get("availability")),
-            "shipping": shipping_obj.get("short") or shipping_obj.get("tooltip"),
+            "shipping": shipping_text,
+            "shipping_cost": shipping_cost_from_text(shipping_text),
             "url": buy_url,
         })
     return sort_offers(offers)
@@ -1861,7 +1955,7 @@ def local_match_state(offers: list[dict]) -> tuple[dict | None, bool, float | No
     local = next((o for o in offers if o.get("local") or o.get("store") == LOCAL_STORE_NAME), None)
     if not local or not availability_ok(local.get("availability", "in_stock")):
         return local, False, None
-    local_price = parse_price(local.get("price"))
+    local_price = offer_total(local)
     if not local_price:
         return local, False, None
     other_offers = [o for o in offers if not (o.get("local") or o.get("store") == LOCAL_STORE_NAME)]
@@ -1930,11 +2024,15 @@ def titles_look_same(target_title: str, candidate_title: str) -> bool:
     )
 
 
-def _offer_from_search_html(html: str, url: str, target_title: str) -> dict | None:
+def _offer_from_search_html(html: str, url: str, target_title: str, currency: str = "USD") -> dict | None:
     meta = extract_metadata(html, url)
     if not meta.get("title") or not titles_look_same(target_title, meta["title"]):
         return None
-    offers = sort_offers(meta.get("offers") or [])
+    wanted = (currency or "USD").upper()
+    offers = [
+        o for o in sort_offers(meta.get("offers") or [])
+        if str(o.get("currency") or "USD").upper() == wanted
+    ]
     if not offers:
         return None
     offer = dict(offers[0])
@@ -1945,7 +2043,7 @@ def _offer_from_search_html(html: str, url: str, target_title: str) -> dict | No
     return offer
 
 
-def discover_store_offers(title: str, primary_url: str) -> tuple[list[dict], list[str]]:
+def discover_store_offers(title: str, primary_url: str, currency: str = "USD") -> tuple[list[dict], list[str]]:
     """Search the web for the exact product and keep pages that yield a matching price."""
     if not MULTI_STORE_ENABLED or not DEGOOG_URL or MULTI_STORE_MAX_STORES <= 0:
         return [], []
@@ -1992,7 +2090,7 @@ def discover_store_offers(title: str, primary_url: str) -> tuple[list[dict], lis
             if looks_blocked(html):
                 blocked.append(url)
                 continue
-            offer = _offer_from_search_html(html, url, title)
+            offer = _offer_from_search_html(html, url, title, currency)
             if offer:
                 extras.append(offer)
                 extra_urls.append(normalize_url(url))
@@ -2015,7 +2113,7 @@ def discover_store_offers(title: str, primary_url: str) -> tuple[list[dict], lis
                 timeout_ms=int(browser_timeout * 1000),
                 request_timeout=min(remaining + 2, browser_timeout + 5),
             )
-            offer = _offer_from_search_html(html, url, title)
+            offer = _offer_from_search_html(html, url, title, currency)
             if offer:
                 extras.append(offer)
                 extra_urls.append(normalize_url(url))
@@ -2106,15 +2204,24 @@ def slick_fetch(terms: list[str]) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def sort_offers(offers: list[dict]) -> list[dict]:
-    return sorted(offers, key=lambda o: (0 if availability_ok(o.get("availability", "in_stock")) else 1, float(o.get("price") or 0)))
+    return sorted(
+        offers,
+        key=lambda o: (
+            0 if availability_ok(o.get("availability", "in_stock")) else 1,
+            offer_total(o) if offer_total(o) is not None else float("inf"),
+        ),
+    )
 
 
 def current_lowest(offers: list[dict]) -> tuple[float | None, dict | None]:
-    usable = [o for o in offers if parse_price(o.get("price")) and availability_ok(o.get("availability", "in_stock"))]
+    usable = [
+        o for o in offers
+        if parse_price(o.get("price")) and availability_ok(o.get("availability", "in_stock"))
+    ]
     if not usable:
         return None, None
-    best = min(usable, key=lambda o: float(o["price"]))
-    return float(best["price"]), best
+    best = min(usable, key=lambda o: offer_total(o) if offer_total(o) is not None else float("inf"))
+    return float(offer_total(best)), best
 
 
 def refresh_price(watch_id: int, *, raise_errors: bool = False) -> dict | None:
@@ -2222,13 +2329,17 @@ def refresh_price(watch_id: int, *, raise_errors: bool = False) -> dict | None:
             reason = "target"
         old_local, old_local_match, old_other = local_match_state(old_offers)
         new_local, new_local_match, new_other = local_match_state(offers)
+        old_local_total = offer_total(old_local) if old_local else None
+        new_local_total = offer_total(new_local) if new_local else None
         local_new_alert = bool(
             new_local_match
             and new_local
             and (
                 not old_local_match
                 or old_local is None
-                or abs(float(old_local.get("price") or 0) - float(new_local.get("price") or 0)) > 0.005
+                or old_local_total is None
+                or new_local_total is None
+                or abs(float(old_local_total) - float(new_local_total)) > 0.005
             )
         )
         if reason is None and local_new_alert:
@@ -2398,8 +2509,9 @@ def add_watch(url: str, target_price: float | None = None, forced_bgo_item: dict
         for offer in offers:
             if offer.get("url") in (None, "", url, canonical):
                 offer["url"] = ref
+        currency = offers[0].get("currency") or "USD"
         try:
-            extra_offers, extra_urls = discover_store_offers(title, ref)
+            extra_offers, extra_urls = discover_store_offers(title, ref, currency)
         except Exception as exc:
             log.warning("Multi-store discovery failed for %s: %s", url, exc)
             extra_offers, extra_urls = [], []
@@ -2622,7 +2734,9 @@ def watch_summary(watch: dict, *, include_offers: bool = False) -> dict:
     if local_offer:
         out["local_offer"] = {
             "store": local_offer.get("store"),
-            "price": local_offer.get("price"),
+            "price": offer_total(local_offer),
+            "base_price": parse_price(local_offer.get("price")),
+            "shipping_cost": local_offer.get("shipping_cost"),
             "availability": local_offer.get("availability"),
             "url": local_offer.get("url"),
             "close_to_best": local_close,
@@ -2870,9 +2984,15 @@ def money(price: float | None, currency: str = "USD") -> str:
 def offer_lines(offers: list[dict], limit: int = 12) -> list[str]:
     lines = []
     for o in sort_offers(offers)[:limit]:
-        ship = f" ({o['shipping']})" if o.get("shipping") else ""
+        total = offer_total(o)
+        base = parse_price(o.get("price"))
+        ship_cost = o.get("shipping_cost")
+        price_text = money(total, o.get("currency") or "USD")
+        if ship_cost is not None and base is not None and total is not None and abs(total - base) > 0.005:
+            price_text += f" ({money(base, o.get('currency') or 'USD')} + {money(ship_cost, o.get('currency') or 'USD')} shipping)"
+        ship = f" ({o['shipping']})" if (o.get("shipping") and ship_cost is None) else ""
         avail = "" if availability_ok(o.get("availability", "in_stock")) else " [out of stock]"
-        lines.append(f"{o.get('store') or 'Store'} {money(o.get('price'), o.get('currency') or 'USD')}{ship}{avail}")
+        lines.append(f"{o.get('store') or 'Store'} {price_text}{ship}{avail}")
     if len(offers) > limit:
         lines.append(f"...and {len(offers) - limit} more")
     return lines
@@ -2920,7 +3040,7 @@ def wrap_email(title: str, intro: str, watch: dict, offers: list[dict], current:
     local_html = ""
     local_text = ""
     if local_offer:
-        local_price = parse_price(local_offer.get("price"))
+        local_price = offer_total(local_offer)
         local_url = str(local_offer.get("url") or "")
         if availability_ok(local_offer.get("availability", "in_stock")) and local_price:
             tag = ""
@@ -2968,9 +3088,18 @@ def wrap_email(title: str, intro: str, watch: dict, offers: list[dict], current:
         buy = ""
         if availability_ok(o.get("availability", "in_stock")) and o.get("url"):
             buy = f"<a href=\"{esc(str(o['url']))}\">Buy</a>"
+        total = offer_total(o)
+        base = parse_price(o.get("price"))
+        ship_cost = o.get("shipping_cost")
+        extra = ""
+        if ship_cost is not None and base is not None and total is not None and abs(total - base) > 0.005:
+            extra = f"<br><small style='color:#667085'>{esc(money(base, o.get('currency') or 'USD'))} + {esc(money(ship_cost, o.get('currency') or 'USD'))} shipping</small>"
+            ship = ""
+        elif ship_cost == 0 and ship:
+            ship = "free shipping"
         rows_list.append(
             f"<tr><td style='padding:4px 10px 4px 0'>{esc(store_name)}</td>"
-            f"<td style='padding:4px 10px 4px 0'><strong>{esc(money(o.get('price'), o.get('currency') or 'USD'))}</strong></td>"
+            f"<td style='padding:4px 10px 4px 0'><strong>{esc(money(total, o.get('currency') or 'USD'))}</strong>{extra}</td>"
             f"<td style='padding:4px 10px 4px 0;color:#667085'>{esc(ship)}{esc(sold_out)}</td>"
             f"<td style='padding:4px 0'>{buy}</td></tr>"
         )
@@ -3020,7 +3149,7 @@ def send_update_email(watch: dict, event: dict | None, deals: list[dict]) -> Non
             intro = f"The price hit your target of {money(watch.get('target_price'), currency)}."
         elif reason == "local_match":
             local = event.get("local_offer") or {}
-            local_price = local.get("price")
+            local_price = offer_total(local)
             best_other = event.get("best_other_price")
             title = f"Local store match: {watch['title']} is {money(local_price, currency)} at {LOCAL_STORE_NAME}"
             intro = f"{LOCAL_STORE_NAME} has it in stock for {money(local_price, currency)}"
@@ -3287,14 +3416,16 @@ def build_price_trail(history: list[dict], currency: str) -> str:
 
 def build_offer_table(offers: list[dict], best_offer: dict | None, currency: str) -> str:
     ordered = sort_offers(offers)
-    best_price = parse_price(best_offer.get("price")) if best_offer else None
+    best_price = offer_total(best_offer) if best_offer else None
     rows = []
     for offer in ordered:
         store = str(offer.get("store") or "Store")
         is_local = bool(offer.get("local") or store == LOCAL_STORE_NAME)
         availability = offer.get("availability") or "in_stock"
         buyable = availability_ok(availability)
-        price = parse_price(offer.get("price"))
+        price = offer_total(offer)
+        base_price = parse_price(offer.get("price"))
+        ship_cost = offer.get("shipping_cost")
         is_best = bool(
             buyable and price is not None and best_price is not None and abs(price - best_price) < 0.005
         )
@@ -3318,6 +3449,12 @@ def build_offer_table(offers: list[dict], best_offer: dict | None, currency: str
             delta_html = f'<span class="delta">+{html_lib.escape(money(price - best_price, currency))}</span>'
         avail_text, avail_cls = availability_label(availability)
         ship = str(offer.get("shipping") or "").strip()
+        breakdown = ""
+        if ship_cost is not None and base_price is not None and price is not None and abs(price - base_price) > 0.005:
+            breakdown = f'<span class="ship">{html_lib.escape(money(base_price, offer.get("currency") or currency))} + {html_lib.escape(money(ship_cost, offer.get("currency") or currency))} shipping</span>'
+            ship = ""
+        elif ship_cost == 0 and ship:
+            ship = "free shipping"
         ship_html = f'<span class="ship">{html_lib.escape(ship)}</span>' if ship else ""
         url = safe_url(offer.get("url"))
         if url != "#" and buyable:
@@ -3333,7 +3470,7 @@ def build_offer_table(offers: list[dict], best_offer: dict | None, currency: str
         rows.append(
             f'<tr class="{" ".join(classes)}">'
             f'<td class="store-cell"><span class="store-name">{html_lib.escape(store)}</span>{"".join(tags)}</td>'
-            f'<td class="num price-cell"><span class="amount">{price_text}</span>{delta_html}</td>'
+            f'<td class="num price-cell"><span class="amount">{price_text}</span>{breakdown}{delta_html}</td>'
             f'<td><span class="avail avail-{avail_cls}">{avail_text}</span>{ship_html}</td>'
             f'<td class="num">{link}</td></tr>'
         )
@@ -3368,7 +3505,7 @@ def build_watch_card(watch: dict, csrf: str, next_path: str) -> tuple[str, dict]
     buy_url = safe_url((best_offer or {}).get("url"), buy_fallback) if current is not None else buy_fallback
     source_label = "Board Game Oracle" if watch["source"] == "boardgameoracle" else "Direct store"
     local_offer, local_close, local_best_other = local_match_state(offers)
-    local_price = parse_price(local_offer.get("price")) if local_offer else None
+    local_price = offer_total(local_offer) if local_offer else None
     local_in_stock = bool(
         local_offer and local_price is not None and availability_ok(local_offer.get("availability", "in_stock"))
     )
