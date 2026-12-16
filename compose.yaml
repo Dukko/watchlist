@@ -31,3 +31,20 @@ services:
     container_name: watchlist-scraper
     image: jez500/seleniumbase-scrapper:latest
     restart: unless-stopped
+
+  degoog:
+    container_name: watchlist-degoog
+    image: ghcr.io/degoog-org/degoog:latest
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: ${DEGOOG_DATA_DIR:-./data/degoog}
+        target: /app/data
+    environment:
+      DEGOOG_SETTINGS_PASSWORDS: ${DEGOOG_SETTINGS_PASSWORDS:?DEGOOG_SETTINGS_PASSWORDS missing from .env}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:4444/healthz"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 30s

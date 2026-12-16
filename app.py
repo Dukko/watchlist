@@ -20,6 +20,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1127,6 +1128,13 @@ LOCAL_STORE_NAME = os.environ.get("LOCAL_STORE_NAME", "All Systems Go Games").st
 LOCAL_STORE_BASE = os.environ.get("LOCAL_STORE_BASE", "https://allsystemsgo.games").strip().rstrip("/")
 LOCAL_STORE_MATCH_PERCENT = max(0.0, float(os.environ.get("LOCAL_STORE_MATCH_PERCENT", "5")))
 LOCAL_STORE_MATCH_ABS = max(0.0, float(os.environ.get("LOCAL_STORE_MATCH_ABS", "2")))
+DEGOOG_URL = os.environ.get("DEGOOG_URL", "http://degoog:4444/api/search").strip()
+MULTI_STORE_ENABLED = os.environ.get("MULTI_STORE_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+MULTI_STORE_MAX_STORES = max(0, int(os.environ.get("MULTI_STORE_MAX_STORES", "4")))
+MULTI_STORE_MAX_CANDIDATES = max(1, int(os.environ.get("MULTI_STORE_MAX_CANDIDATES", "10")))
+MULTI_STORE_BUDGET_SECONDS = max(5.0, float(os.environ.get("MULTI_STORE_BUDGET_SECONDS", "35")))
+MULTI_STORE_BROWSER_TIMEOUT_SECONDS = max(5.0, float(os.environ.get("MULTI_STORE_BROWSER_TIMEOUT_SECONDS", "15")))
+SLICK_MAX_AGE_DAYS = max(1, int(os.environ.get("SLICK_MAX_AGE_DAYS", "7")))
 PRICE_CHECK_MINUTES = max(5, int(os.environ.get("PRICE_CHECK_MINUTES", str(PRICE_CHECK_MINUTES))))
 SLICK_CHECK_MINUTES = max(5, int(os.environ.get("SLICK_CHECK_MINUTES", str(SLICK_CHECK_MINUTES))))
 MIN_DROP_PERCENT = max(0.0, float(os.environ.get("MIN_DROP_PERCENT", str(MIN_DROP_PERCENT))))
@@ -1215,6 +1223,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE watches ADD COLUMN local_handle TEXT")
         if "notes" not in cols:
             conn.execute("ALTER TABLE watches ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
+        if "extra_urls" not in cols:
+            conn.execute("ALTER TABLE watches ADD COLUMN extra_urls TEXT NOT NULL DEFAULT '[]'")
         # Existing watches predate price history; their last known price is the real baseline.
         for row in conn.execute(
             "SELECT id, last_price, last_checked_at, created_at FROM watches WHERE last_price IS NOT NULL"
@@ -1282,7 +1292,7 @@ def http_get(
     raise last_err or RuntimeError("request failed")
 
 
-def fetch_via_scraper(url: str) -> str:
+def fetch_via_scraper(url: str, timeout_ms: int = 40000, request_timeout: float | None = None) -> str:
     if not SCRAPER_URL:
         raise RuntimeError("No browser scraper configured")
     params = {
@@ -1290,10 +1300,10 @@ def fetch_via_scraper(url: str) -> str:
         "sleep": "1500",
         "full-content": "true",
         "wait-until": "domcontentloaded",
-        "timeout": "40000",
+        "timeout": str(timeout_ms),
     }
     sep = "&" if "?" in SCRAPER_URL else "?"
-    text, _ = http_get(SCRAPER_URL + sep + urllib.parse.urlencode(params), timeout=60)
+    text, _ = http_get(SCRAPER_URL + sep + urllib.parse.urlencode(params), timeout=request_timeout or 60)
     data = json.loads(text)
     content = data.get("fullContent") or ""
     if not content:
@@ -1862,6 +1872,160 @@ def local_match_state(offers: list[dict]) -> tuple[dict | None, bool, float | No
 
 
 # ---------------------------------------------------------------------------
+# Multi-store search for non-boardgames (Degoog + page validation)
+# ---------------------------------------------------------------------------
+
+TITLE_NOISE_WORDS = {
+    "a", "an", "the", "and", "or", "for", "with", "of", "in", "on", "to", "by",
+    "paperback", "hardcover", "kindle", "ebook", "audiobook", "mass", "market",
+    "edition", "new", "used", "dvd", "blu", "ray", "cd", "vinyl", "lp",
+}
+DISCOVERY_EXCLUDE_HOSTS = (
+    "reddit.", "wikipedia.", "youtube.", "youtu.be", "facebook.", "instagram.",
+    "pinterest.", "twitter.", "x.com", "tiktok.", "google.", "bing.", "yahoo.",
+    "duckduckgo.", "goodreads.", "pricecharting.",
+    "bookfinder.", "books.google.",
+)
+
+
+def degoog_search(query: str) -> list[dict]:
+    if not DEGOOG_URL or not query:
+        return []
+    url = DEGOOG_URL + "?" + urllib.parse.urlencode({"q": query, "format": "json"})
+    try:
+        text, _ = http_get(url, accept="application/json", timeout=25, retries=1)
+        data = json.loads(text)
+        results = data.get("results")
+        return results if isinstance(results, list) else []
+    except Exception as exc:
+        log.warning("Degoog search failed for %r: %s", query, exc)
+        return []
+
+
+def _title_tokens_for_match(title: str) -> list[str]:
+    return [w for w in tokenize(clean_title(title)) if w not in TITLE_NOISE_WORDS]
+
+
+def titles_look_same(target_title: str, candidate_title: str) -> bool:
+    target = _title_tokens_for_match(target_title)
+    candidate = _title_tokens_for_match(candidate_title)
+    if not target or not candidate:
+        return False
+    t_set, c_set = set(target), set(candidate)
+    if t_set == c_set:
+        return True
+    nt, nc = " ".join(target), " ".join(candidate)
+    if len(target) >= 3 and (nt in nc or nc in nt):
+        return True
+    missing = t_set - c_set
+    overlap = len(t_set & c_set)
+    if not missing:
+        return True
+    # Tolerate one non-numeric noise token, never a missing edition number.
+    return (
+        len(target) > 2
+        and len(missing) <= 1
+        and overlap >= int(len(t_set) * 0.8)
+        and not any(tok.isdigit() for tok in missing)
+    )
+
+
+def _offer_from_search_html(html: str, url: str, target_title: str) -> dict | None:
+    meta = extract_metadata(html, url)
+    if not meta.get("title") or not titles_look_same(target_title, meta["title"]):
+        return None
+    offers = sort_offers(meta.get("offers") or [])
+    if not offers:
+        return None
+    offer = dict(offers[0])
+    norm = normalize_url(url)
+    offer["url"] = norm
+    if not offer.get("store"):
+        offer["store"] = urllib.parse.urlsplit(norm).netloc.lower().removeprefix("www.")[:100]
+    return offer
+
+
+def discover_store_offers(title: str, primary_url: str) -> tuple[list[dict], list[str]]:
+    """Search the web for the exact product and keep pages that yield a matching price."""
+    if not MULTI_STORE_ENABLED or not DEGOOG_URL or MULTI_STORE_MAX_STORES <= 0:
+        return [], []
+    deadline = time.monotonic() + MULTI_STORE_BUDGET_SECONDS
+    clean = clean_title(title)
+    if not clean:
+        return [], []
+    results = degoog_search(f'"{clean}" buy')
+    if len(results) < 3:
+        results = degoog_search(f"{clean} buy")
+    primary_host = urllib.parse.urlsplit(primary_url).netloc.lower().removeprefix("www.")
+    candidates: list[str] = []
+    seen_hosts: set[str] = set()
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        url = str(result.get("url") or "").strip()
+        p = urllib.parse.urlsplit(url)
+        if p.scheme not in ("http", "https") or not p.netloc:
+            continue
+        host = p.netloc.lower().removeprefix("www.")
+        if host == primary_host or host in seen_hosts:
+            continue
+        if any(part in host for part in DISCOVERY_EXCLUDE_HOSTS):
+            continue
+        if normalize_url(url) == normalize_url(primary_url):
+            continue
+        seen_hosts.add(host)
+        candidates.append(url)
+        if len(candidates) >= MULTI_STORE_MAX_CANDIDATES:
+            break
+
+    extras: list[dict] = []
+    extra_urls: list[str] = []
+    blocked: list[str] = []
+
+    # Fast pass: direct HTTP for stores that allow ordinary requests.
+    for url in candidates:
+        if len(extras) >= MULTI_STORE_MAX_STORES or time.monotonic() >= deadline:
+            break
+        remaining = deadline - time.monotonic()
+        try:
+            html, _ = http_get(url, timeout=min(6.0, max(2.0, remaining)), retries=0)
+            if looks_blocked(html):
+                blocked.append(url)
+                continue
+            offer = _offer_from_search_html(html, url, title)
+            if offer:
+                extras.append(offer)
+                extra_urls.append(normalize_url(url))
+        except Exception:
+            blocked.append(url)
+
+    # Browser pass only for pages that blocked direct requests, within budget.
+    if extras and len(extras) >= MULTI_STORE_MAX_STORES:
+        return extras, extra_urls
+    for url in blocked:
+        if len(extras) >= MULTI_STORE_MAX_STORES or time.monotonic() >= deadline:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining < 5:
+            break
+        browser_timeout = min(MULTI_STORE_BROWSER_TIMEOUT_SECONDS, max(5.0, remaining))
+        try:
+            html = fetch_via_scraper(
+                url,
+                timeout_ms=int(browser_timeout * 1000),
+                request_timeout=min(remaining + 2, browser_timeout + 5),
+            )
+            offer = _offer_from_search_html(html, url, title)
+            if offer:
+                extras.append(offer)
+                extra_urls.append(normalize_url(url))
+        except Exception as exc:
+            log.debug("Search candidate failed %s: %s", url, exc)
+
+    return extras, extra_urls
+
+
+# ---------------------------------------------------------------------------
 # Slickdeals
 # ---------------------------------------------------------------------------
 
@@ -1895,6 +2059,33 @@ def slick_title_matches(title: str, terms: list[str]) -> bool:
     return hits >= max(2, (len(terms) + 1) // 2)
 
 
+def slick_parse_rss(text: str, terms: list[str], *, now: datetime | None = None) -> list[dict]:
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise RuntimeError(f"Slickdeals returned invalid RSS: {exc}") from exc
+    cutoff = (now or utcnow()) - timedelta(days=SLICK_MAX_AGE_DAYS)
+    results = []
+    for item in root.findall("./channel/item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or item.findtext("guid") or "").strip()
+        raw_date = (item.findtext("pubDate") or item.findtext("{http://purl.org/dc/elements/1.1/}date") or "").strip()
+        if not title or not link or not raw_date or not slick_title_matches(title, terms):
+            continue
+        try:
+            published = parsedate_to_datetime(raw_date)
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=timezone.utc)
+            published = published.astimezone(timezone.utc)
+        except Exception:
+            continue
+        if published < cutoff:
+            continue
+        key = hashlib.sha1(link.encode("utf-8")).hexdigest()[:24]
+        results.append({"key": key, "title": title, "url": link, "published_at": published.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    return results
+
+
 def slick_fetch(terms: list[str]) -> list[dict]:
     if not terms:
         return []
@@ -1907,19 +2098,7 @@ def slick_fetch(terms: list[str]) -> list[dict]:
     }
     url = SLICK_RSS + "?" + urllib.parse.urlencode(params)
     text, _ = http_get(url, accept="application/rss+xml,application/xml,text/xml,*/*")
-    try:
-        root = ET.fromstring(text)
-    except ET.ParseError as exc:
-        raise RuntimeError(f"Slickdeals returned invalid RSS: {exc}") from exc
-    results = []
-    for item in root.findall("./channel/item"):
-        title = (item.findtext("title") or "").strip()
-        link = (item.findtext("link") or item.findtext("guid") or "").strip()
-        if not title or not link or not slick_title_matches(title, terms):
-            continue
-        key = hashlib.sha1(link.encode("utf-8")).hexdigest()[:24]
-        results.append({"key": key, "title": title, "url": link})
-    return results
+    return slick_parse_rss(text, terms)
 
 
 # ---------------------------------------------------------------------------
@@ -1945,6 +2124,7 @@ def refresh_price(watch_id: int, *, raise_errors: bool = False) -> dict | None:
         if row is None:
             return None
         watch = dict(row)
+    old_offers = json.loads(watch.get("last_offers") or "[]")
     try:
         if watch["source"] == "boardgameoracle":
             offers = bgo_offers(watch["source_ref"])
@@ -1954,16 +2134,65 @@ def refresh_price(watch_id: int, *, raise_errors: bool = False) -> dict | None:
             if local_offer:
                 offers = sort_offers(list(offers) + [local_offer])
         else:
-            html = fetch_page_html(watch["source_url"])
-            meta = extract_metadata(html, watch["source_url"])
-            offers = sort_offers(meta["offers"])
+            primary_norm = normalize_url(watch["source_url"])
+            extra_urls = json.loads(watch.get("extra_urls") or "[]")
+            if not isinstance(extra_urls, list):
+                extra_urls = []
+            if not extra_urls:
+                extra_urls = sorted({
+                    normalize_url(str(o.get("url") or ""))
+                    for o in old_offers
+                    if o.get("url") and not o.get("local") and normalize_url(str(o.get("url"))) != primary_norm
+                })
+            urls = [watch["source_url"]]
+            seen_urls = {primary_norm}
+            for extra in extra_urls:
+                norm_extra = normalize_url(str(extra))
+                if norm_extra and norm_extra not in seen_urls:
+                    seen_urls.add(norm_extra)
+                    urls.append(str(extra))
+            old_by_url: dict[str, list[dict]] = {}
+            for old_offer in old_offers:
+                old_url = normalize_url(str(old_offer.get("url") or watch["source_url"]))
+                old_by_url.setdefault(old_url, []).append(old_offer)
+            collected: list[dict] = []
+            errors: list[str] = []
+            fresh_found = 0
+            for u in urls:
+                norm_u = normalize_url(u)
+                try:
+                    html = fetch_page_html(u)
+                    meta = extract_metadata(html, u)
+                    found = sort_offers(meta["offers"])
+                    if not found:
+                        errors.append(f"{norm_u}: no price found")
+                    fresh_found += len(found)
+                    for offer in found:
+                        if offer.get("url") in (None, "", u, norm_u):
+                            offer["url"] = norm_u
+                        collected.append(offer)
+                except Exception as exc:
+                    errors.append(f"{norm_u}: {exc}")
+                    collected.extend(old_by_url.get(norm_u, []))
+            seen_pairs: set[tuple[str, str]] = set()
+            deduped: list[dict] = []
+            for offer in sort_offers(collected):
+                pair = (normalize_url(str(offer.get("url") or "")), str(offer.get("store") or ""))
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                deduped.append(offer)
+            offers = deduped
+            if errors:
+                log.warning("Partial direct fetch failure for watch %s: %s", watch_id, "; ".join(errors)[:500])
+            if fresh_found == 0:
+                raise RuntimeError("; ".join(errors)[:300] or "No price found")
         if not offers:
             raise RuntimeError("No price found")
         current, best_offer = current_lowest(offers)
         old_last = watch["last_price"]
         old_lowest = watch["lowest_price"]
         old_target_hit = bool(watch["target_hit"])
-        old_offers = json.loads(watch.get("last_offers") or "[]")
         target_price = watch["target_price"]
 
         new_low = False
@@ -2131,6 +2360,7 @@ def add_watch(url: str, target_price: float | None = None, forced_bgo_item: dict
 
     meta: dict = {}
     raw_title = ""
+    extra_urls: list[str] = []
     if forced_bgo_item is not None:
         bgo_item = forced_bgo_item
     else:
@@ -2168,6 +2398,21 @@ def add_watch(url: str, target_price: float | None = None, forced_bgo_item: dict
         for offer in offers:
             if offer.get("url") in (None, "", url, canonical):
                 offer["url"] = ref
+        try:
+            extra_offers, extra_urls = discover_store_offers(title, ref)
+        except Exception as exc:
+            log.warning("Multi-store discovery failed for %s: %s", url, exc)
+            extra_offers, extra_urls = [], []
+        existing_keys = {
+            (normalize_url(str(o.get("url") or "")), str(o.get("store") or ""))
+            for o in offers
+        }
+        for extra_offer in extra_offers:
+            key = (normalize_url(str(extra_offer.get("url") or "")), str(extra_offer.get("store") or ""))
+            if key not in existing_keys:
+                existing_keys.add(key)
+                offers.append(extra_offer)
+        offers = sort_offers(offers)
         currency = offers[0].get("currency") or "USD"
 
     if find_duplicate(source, ref):
@@ -2189,12 +2434,12 @@ def add_watch(url: str, target_price: float | None = None, forced_bgo_item: dict
             """INSERT INTO watches
                (input_url, source, source_ref, source_url, title, currency, target_price,
                 lowest_price, last_price, last_offers, target_hit, last_checked_at,
-                slick_query, slick_terms, last_slick_checked_at, created_at, local_handle)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                slick_query, slick_terms, last_slick_checked_at, created_at, local_handle, extra_urls)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 url, source, ref, source_url, title, currency, target_price,
                 current, current, json.dumps(offers), 1 if target_hit else 0, now,
-                query, json.dumps(terms), None, now, local_handle,
+                query, json.dumps(terms), None, now, local_handle, json.dumps(extra_urls),
             ),
         )
         watch_id = int(cur.lastrowid)
@@ -2263,8 +2508,10 @@ def restore_watch(token: str) -> tuple[int, str]:
             "target_price", "lowest_price", "last_price", "last_offers", "target_hit",
             "last_checked_at", "last_error", "slick_query", "slick_terms",
             "last_slick_checked_at", "created_at", "active", "local_handle", "notes",
+            "extra_urls",
         ]
         values = [watch.get(col) for col in columns]
+        values[columns.index("extra_urls")] = watch.get("extra_urls") or "[]"
         cur = conn.execute(
             f"INSERT INTO watches ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
             values,
