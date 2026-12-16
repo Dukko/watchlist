@@ -479,10 +479,12 @@ def bgo_search(title: str) -> dict | None:
             continue
         containment = overlap / len(bgo_tokens)
         coverage = overlap / len(q_tokens)
-        score = containment * 0.75 + coverage * 0.25
+        # Long Amazon titles bury a short game name; BGO tokens all being in the
+        # product title is the strong signal, coverage only breaks ties.
+        score = containment + 0.05 * coverage
         if normalized_title(str(item.get("title") or "")) == normalized_title(query):
-            score = 1.0
-        if score >= 0.78 and (containment >= 0.8 or score >= 0.9):
+            score = 1.1
+        if score >= 0.8 and containment >= 0.8:
             if best is None or score > best[0]:
                 best = (score, item)
     return best[1] if best else None
@@ -744,7 +746,7 @@ def normalize_url(url: str) -> str:
     return urllib.parse.urlunsplit(("https", netloc, path, query, ""))
 
 
-def add_watch(url: str, target_price: float | None = None) -> dict:
+def add_watch(url: str, target_price: float | None = None, forced_bgo_item: dict | None = None) -> dict:
     url = (url or "").strip()
     p = urllib.parse.urlsplit(url)
     if p.scheme not in ("http", "https") or not p.netloc:
@@ -752,17 +754,21 @@ def add_watch(url: str, target_price: float | None = None) -> dict:
     if target_price is not None and (target_price != target_price or target_price <= 0):
         raise ValueError("Target price must be a positive number")
 
-    html = fetch_page_html(url)
-    meta = extract_metadata(html, url)
-    raw_title = meta["title"]
-    if not raw_title:
-        raise ValueError("Could not read a product title from that page")
-
-    bgo_item = None
-    try:
-        bgo_item = bgo_search(raw_title)
-    except Exception as exc:
-        log.warning("Board Game Oracle lookup failed for %s: %s", url, exc)
+    meta: dict = {}
+    raw_title = ""
+    if forced_bgo_item is not None:
+        bgo_item = forced_bgo_item
+    else:
+        html = fetch_page_html(url)
+        meta = extract_metadata(html, url)
+        raw_title = meta["title"]
+        if not raw_title:
+            raise ValueError("Could not read a product title from that page")
+        bgo_item = None
+        try:
+            bgo_item = bgo_search(raw_title)
+        except Exception as exc:
+            log.warning("Board Game Oracle lookup failed for %s: %s", url, exc)
 
     if bgo_item is not None:
         source = "boardgameoracle"
