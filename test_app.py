@@ -63,6 +63,19 @@ class ParsingTests(unittest.TestCase):
         names = {t["name"] for t in tools["result"]["tools"]}
         self.assertEqual(names, {"watchlist_add", "watchlist_list", "watchlist_check", "watchlist_remove"})
 
+    def test_amazon_book_dom_fallback(self):
+        html = '''<html><head><title>Book: Author: 9781534312012: Amazon.com: Books</title></head>
+        <body><span id="productTitle"> Kill 6 Billion Demons Book 3 </span>
+        <div id="availability"><span>In Stock</span></div>
+        <div id="corePrice_feature_div"><span class="a-price"><span class="a-offscreen">$15.83</span></span></div>
+        </body></html>'''
+        meta = app.extract_metadata(html, "https://www.amazon.com/dp/1534312013/")
+        self.assertEqual(meta["title"], "Kill 6 Billion Demons Book 3")
+        self.assertEqual(len(meta["offers"]), 1)
+        self.assertEqual(meta["offers"][0]["price"], 15.83)
+        self.assertEqual(meta["offers"][0]["currency"], "USD")
+        self.assertEqual(meta["offers"][0]["store"], "Amazon")
+
 
 def _jsonld_page(price: float, title: str = "Sample Widget") -> str:
     data = {

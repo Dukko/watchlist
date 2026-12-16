@@ -1360,6 +1360,7 @@ def clean_title(raw: str | None) -> str:
     if not s:
         return ""
     s = re.sub(r"^(?:Amazon\.[a-z.]+|Amazon)\s*:\s*", "", s, flags=re.I)
+    s = re.sub(r"\s*[:\-|]\s*Amazon\.com.*$", "", s, flags=re.I)
     # Most store titles put the product first, before a pipe or spaced dash.
     for sep in (" | ", " – ", " — ", " - ", " : "):
         if sep in s:
@@ -1422,6 +1423,96 @@ def normalize_availability(value) -> str:
 
 def availability_ok(avail: str) -> bool:
     return avail != "out_of_stock"
+
+
+def html_to_text(fragment: str) -> str:
+    return re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", fragment or ""))).strip()
+
+
+SYMBOL_CURRENCY = {
+    "US$": "USD", "CA$": "CAD", "C$": "CAD", "AU$": "AUD", "A$": "AUD",
+    "NZ$": "NZD", "$": "USD", "£": "GBP", "€": "EUR", "¥": "JPY", "₹": "INR",
+}
+
+
+def parse_money_text(value) -> tuple[float | None, str | None]:
+    s = html_lib.unescape(str(value or "")).strip()
+    if not s:
+        return None, None
+    m = re.search(r"(US\$|CA\$|C\$|AU\$|A\$|NZ\$|\$|£|€|¥|₹)\s*(\d[\d,]*(?:\.\d{1,2})?)", s)
+    if m:
+        try:
+            return float(m.group(2).replace(",", "")), SYMBOL_CURRENCY[m.group(1)]
+        except ValueError:
+            return None, None
+    m = re.search(r"(\d[\d,]*(?:\.\d{1,2})?)\s*(USD|GBP|EUR|CAD|AUD|NZD|JPY|INR)\b", s, re.I)
+    if m:
+        try:
+            return float(m.group(1).replace(",", "")), m.group(2).upper()
+        except ValueError:
+            return None, None
+    return None, None
+
+
+def extract_dom_title(html: str) -> str | None:
+    m = re.search(r'id=["\']productTitle["\'][^>]*>(.*?)</(?:span|h1)>', html, re.I | re.S)
+    if m:
+        title = clean_title(html_to_text(m.group(1)))
+        if title:
+            return title
+    return None
+
+
+def extract_dom_offers(html: str, domain: str, page_url: str) -> list[dict]:
+    host = urllib.parse.urlsplit(page_url).netloc.lower()
+    store = "Amazon" if host.startswith("amazon.") or ".amazon." in host else domain
+    availability = "in_stock"
+    avail_match = re.search(r'id=["\']availability["\'][^>]*>', html, re.I)
+    if avail_match:
+        avail_text = html_to_text(html[avail_match.end():avail_match.end() + 900]).lower()
+        if any(x in avail_text for x in ("out of stock", "unavailable", "temporarily", "currently unavailable", "sold out")):
+            availability = "out_of_stock"
+        elif "in stock" in avail_text or "available" in avail_text:
+            availability = "in_stock"
+
+    # Amazon hides the buy-box price in .a-offscreen spans without JSON-LD.
+    for block_id in ("corePrice_feature_div", "corePriceDisplay_desktop_feature_div", "apex_desktop", "price", "newAccordionRow_0"):
+        for marker in re.finditer(r'id=["\']' + re.escape(block_id) + r'["\']', html):
+            block = html[marker.end():marker.end() + 25000]
+            for m in re.finditer(r'<span[^>]*class=["\'][^"\']*a-offscreen[^"\']*["\'][^>]*>(.*?)</span>', block, re.I | re.S):
+                price, currency = parse_money_text(m.group(1))
+                if price:
+                    return [{
+                        "store": store,
+                        "price": price,
+                        "currency": currency or "USD",
+                        "availability": availability,
+                        "shipping": None,
+                        "url": page_url,
+                    }]
+
+    # Microdata used by some stores that omit JSON-LD.
+    price_attr = re.search(r'itemprop=["\']price["\'][^>]*content=["\']([^"\']+)', html, re.I)
+    if not price_attr:
+        price_attr = re.search(r'content=["\']([^"\']+)["\'][^>]*itemprop=["\']price["\']', html, re.I)
+    if price_attr:
+        raw = price_attr.group(1)
+        price, currency = parse_money_text(raw)
+        if price is None:
+            price = parse_price(raw)
+        cur_match = re.search(r'itemprop=["\']priceCurrency["\'][^>]*content=["\']([^"\']+)', html, re.I)
+        if cur_match:
+            currency = cur_match.group(1).strip().upper()
+        if price:
+            return [{
+                "store": store,
+                "price": price,
+                "currency": currency or "USD",
+                "availability": availability,
+                "shipping": None,
+                "url": page_url,
+            }]
+    return []
 
 
 def extract_jsonld_offers(html: str, default_store: str, page_url: str) -> tuple[list[dict], str | None]:
@@ -1490,16 +1581,18 @@ def extract_metadata(html: str, url: str) -> dict:
     if not offers:
         price = parse_price(meta.get("og:price:amount") or meta.get("product:price:amount") or meta.get("twitter:data1") or meta.get("price"))
         if price:
-            availability = normalize_availability(meta.get("product:availability") or meta.get("og:availability"))
+            availability = normalize_availability(meta.get("product:availability") or meta.get("og:availability") or meta.get("availability"))
             offers.append({
                 "store": domain,
                 "price": price,
-                "currency": str(meta.get("og:price:currency") or meta.get("product:price:currency") or "USD").upper(),
+                "currency": str(meta.get("og:price:currency") or meta.get("product:price:currency") or meta.get("pricecurrency") or "USD").upper(),
                 "availability": availability,
                 "shipping": None,
                 "url": url,
             })
-    title = json_title or clean_title(meta.get("og:title") or meta.get("twitter:title") or parser.title)
+    if not offers:
+        offers = extract_dom_offers(html, domain, url)
+    title = json_title or extract_dom_title(html) or clean_title(meta.get("og:title") or meta.get("twitter:title") or meta.get("title") or parser.title)
     canonical = meta.get("og:url") or meta.get("canonical") or url
     return {"title": title, "offers": offers, "canonical": canonical}
 
@@ -2067,11 +2160,14 @@ def add_watch(url: str, target_price: float | None = None, forced_bgo_item: dict
         if not urllib.parse.urlsplit(canonical).netloc:
             canonical = url
         ref = normalize_url(canonical)
-        source_url = url
+        source_url = ref
         title = raw_title
         offers = sort_offers(meta["offers"])
         if not offers:
             raise ValueError("No Board Game Oracle match and no product price could be read from this page")
+        for offer in offers:
+            if offer.get("url") in (None, "", url, canonical):
+                offer["url"] = ref
         currency = offers[0].get("currency") or "USD"
 
     if find_duplicate(source, ref):
