@@ -501,13 +501,20 @@ def bgo_offers(key: str) -> list[dict]:
             continue
         merchant = item.get("merchant") if isinstance(item.get("merchant"), dict) else {}
         shipping_obj = merchant.get("shipping") if isinstance(merchant.get("shipping"), dict) else {}
+        offer_id = str(item.get("id") or "").strip()
+        buy_url = (
+            "https://jump.boardgameoracle.com/price-search?"
+            + urllib.parse.urlencode({"pid": offer_id, "r": "us"})
+            if offer_id
+            else None
+        )
         offers.append({
             "store": str(merchant.get("name") or item.get("merchantSlug") or "Unknown store")[:100],
             "price": price,
             "currency": str(item.get("currency") or "USD").upper(),
             "availability": normalize_availability(item.get("availability")),
             "shipping": shipping_obj.get("short") or shipping_obj.get("tooltip"),
-            "url": None,
+            "url": buy_url,
         })
     return sort_offers(offers)
 
@@ -897,12 +904,16 @@ def send_email(subject: str, html_body: str, text_body: str) -> bool:
 
 def wrap_email(title: str, intro: str, watch: dict, offers: list[dict], current: float | None, deals: list[dict] | None = None, extra_lines: list[str] | None = None) -> tuple[str, str]:
     link = watch.get("source_url") or watch.get("input_url") or BASE_URL
+    best_offer = sort_offers(offers)[0] if offers else None
+    buy_url = (best_offer or {}).get("url") or link
     esc = html_lib.escape
     text_parts = [f"{title}", "", intro]
     if extra_lines:
         text_parts.extend(extra_lines)
     text_parts.append("")
     text_parts.append(f"Current lowest: {money(current, watch.get('currency') or 'USD')}")
+    if current is not None:
+        text_parts.append(f"Buy now: {buy_url}")
     if watch.get("target_price") is not None:
         text_parts.append(f"Target price: {money(watch['target_price'], watch.get('currency') or 'USD')}")
     text_parts.append("")
@@ -917,12 +928,20 @@ def wrap_email(title: str, intro: str, watch: dict, offers: list[dict], current:
     text_parts.append(f"View offers: {link}")
     text_parts.append(f"Manage watchlist: {BASE_URL}/")
 
-    rows = "".join(
-        f"<tr><td style='padding:4px 10px 4px 0'>{esc(str(o.get('store') or 'Store'))}</td>"
-        f"<td style='padding:4px 10px 4px 0'><strong>{esc(money(o.get('price'), o.get('currency') or 'USD'))}</strong></td>"
-        f"<td style='padding:4px 0;color:#667085'>{esc(str(o.get('shipping') or ''))}{'' if availability_ok(o.get('availability', 'in_stock')) else ' out of stock'}</td></tr>"
-        for o in sort_offers(offers)[:12]
-    )
+    rows_list = []
+    for o in sort_offers(offers)[:12]:
+        ship = str(o.get("shipping") or "")
+        sold_out = "" if availability_ok(o.get("availability", "in_stock")) else " out of stock"
+        buy = ""
+        if availability_ok(o.get("availability", "in_stock")) and o.get("url"):
+            buy = f"<a href=\"{esc(str(o['url']))}\">Buy</a>"
+        rows_list.append(
+            f"<tr><td style='padding:4px 10px 4px 0'>{esc(str(o.get('store') or 'Store'))}</td>"
+            f"<td style='padding:4px 10px 4px 0'><strong>{esc(money(o.get('price'), o.get('currency') or 'USD'))}</strong></td>"
+            f"<td style='padding:4px 10px 4px 0;color:#667085'>{esc(ship)}{esc(sold_out)}</td>"
+            f"<td style='padding:4px 0'>{buy}</td></tr>"
+        )
+    rows = "".join(rows_list)
     deals_html = ""
     if deals:
         deals_html = "<p style='margin:18px 0 6px'><strong>Slickdeals matches</strong></p><ul style='padding-left:18px;margin:0'>" + "".join(
@@ -932,6 +951,7 @@ def wrap_email(title: str, intro: str, watch: dict, offers: list[dict], current:
 <h2 style="font-size:18px;margin:0 0 8px">{esc(title)}</h2>
 <p style="margin:0 0 12px">{esc(intro)}</p>
 <p style="margin:0 0 12px"><strong>Current lowest:</strong> {esc(money(current, watch.get('currency') or 'USD'))}
+{f' <a href="{esc(buy_url)}">Buy now</a>' if current is not None else ''}
 {f"""<br><strong>Target price:</strong> {esc(money(watch['target_price'], watch.get('currency') or 'USD'))}""" if watch.get('target_price') is not None else ''}</p>
 <table style="border-collapse:collapse;font-size:14px">{rows}</table>
 {deals_html}
@@ -1040,6 +1060,7 @@ input[type=url],input[type=number]{width:100%;padding:10px 11px;border:1px solid
 input:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent}
 button{font:inherit;font-weight:600;border-radius:7px;border:1px solid transparent;padding:9px 14px;cursor:pointer}
 .primary{background:var(--accent);color:var(--accent-text)}
+.buy{display:inline-block;background:var(--accent);color:var(--accent-text);text-decoration:none;font-weight:600;padding:5px 12px;border-radius:7px;font-size:13px}
 .ghost{background:transparent;color:var(--text);border-color:var(--border);padding:6px 10px;font-size:13px}
 .danger{background:transparent;color:var(--danger);border-color:var(--border);padding:6px 10px;font-size:13px}
 .msg{padding:10px 12px;border-radius:8px;margin:0 0 16px;border:1px solid var(--border);background:var(--surface)}
@@ -1094,17 +1115,21 @@ def page_html(message: str | None = None, error: str | None = None, csrf: str = 
         lowest = w.get("lowest_price")
         target = w.get("target_price")
         cur_text = money(current, w.get("currency") or "USD") if current is not None else "Out of stock"
+        source_badge = "Board Game Oracle" if w["source"] == "boardgameoracle" else "Direct"
+        source_link = w.get("source_url") or w.get("input_url")
         best_store = ""
+        best_url = source_link
         if current is not None:
             for o in offers:
                 if availability_ok(o.get("availability", "in_stock")) and abs(float(o.get("price") or 0) - float(current)) < 0.005:
                     best_store = str(o.get("store") or "")
+                    best_url = o.get("url") or source_link
                     break
-        source_badge = "Board Game Oracle" if w["source"] == "boardgameoracle" else "Direct"
-        source_link = w.get("source_url") or w.get("input_url")
         price_bits = [f'<strong>{esc(cur_text)}</strong>']
         if best_store:
             price_bits.append(f'<span>at {esc(best_store)}</span>')
+        if current is not None:
+            price_bits.append(f'<a class="buy" href="{esc(best_url)}" target="_blank" rel="noopener noreferrer">Buy now</a>')
         if lowest is not None and current is not None and lowest < current - 0.005:
             price_bits.append(f'<span>all-time low {esc(money(lowest, w.get("currency") or "USD"))}</span>')
         if target is not None:
@@ -1112,12 +1137,17 @@ def page_html(message: str | None = None, error: str | None = None, csrf: str = 
             price_bits.append(f'<span>target {esc(money(target, w.get("currency") or "USD"))}{" (hit)" if hit else ""}</span>')
         offer_html = ""
         if offers:
-            lis = "".join(
-                f"<li>{esc(str(o.get('store') or 'Store'))}: {esc(money(o.get('price'), o.get('currency') or 'USD'))}"
-                f"{(' (' + esc(str(o.get('shipping'))) + ')') if o.get('shipping') else ''}"
-                f"{'' if availability_ok(o.get('availability', 'in_stock')) else ' (out of stock)'}</li>"
-                for o in sort_offers(offers)[:25]
-            )
+            offer_lis = []
+            for o in sort_offers(offers)[:25]:
+                store_name = str(o.get('store') or 'Store')
+                if o.get('url'):
+                    store_html = f'<a href="{esc(str(o["url"]))}" target="_blank" rel="noopener noreferrer">{esc(store_name)}</a>'
+                else:
+                    store_html = esc(store_name)
+                ship = f" ({esc(str(o.get('shipping')))})" if o.get('shipping') else ""
+                sold = '' if availability_ok(o.get('availability', 'in_stock')) else ' (out of stock)'
+                offer_lis.append(f"<li>{store_html}: {esc(money(o.get('price'), o.get('currency') or 'USD'))}{ship}{sold}</li>")
+            lis = "".join(offer_lis)
             offer_html = f'<details class="offers"><summary>{len(offers)} offer{"s" if len(offers) != 1 else ""}</summary><ul>{lis}</ul></details>'
         err_html = f'<div class="err">Last error: {esc(w.get("last_error") or "")}</div>' if w.get("last_error") else ""
         items_html.append(f"""<article class="item">
