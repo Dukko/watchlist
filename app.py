@@ -93,6 +93,7 @@ RESEND_FROM_NAME = os.environ.get("RESEND_FROM_NAME", RESEND_FROM_NAME)
 NOTIFY_EMAILS = [x.strip() for x in os.environ.get("NOTIFY_EMAIL", "").split(",") if x.strip()]
 SCRAPER_URL = os.environ.get("SCRAPER_URL", SCRAPER_URL).strip()
 BASE_URL = os.environ.get("BASE_URL", BASE_URL).rstrip("/")
+MCP_TOKEN = os.environ.get("MCP_TOKEN", "").strip()
 PRICE_CHECK_MINUTES = max(5, int(os.environ.get("PRICE_CHECK_MINUTES", str(PRICE_CHECK_MINUTES))))
 SLICK_CHECK_MINUTES = max(5, int(os.environ.get("SLICK_CHECK_MINUTES", str(SLICK_CHECK_MINUTES))))
 MIN_DROP_PERCENT = max(0.0, float(os.environ.get("MIN_DROP_PERCENT", str(MIN_DROP_PERCENT))))
@@ -846,6 +847,198 @@ def list_watches() -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def watch_summary(watch: dict, *, include_offers: bool = False) -> dict:
+    offers = json.loads(watch.get("last_offers") or "[]")
+    available = [o for o in sort_offers(offers) if availability_ok(o.get("availability", "in_stock")) and parse_price(o.get("price"))]
+    best = available[0] if available else None
+    source_link = watch.get("source_url") or watch.get("input_url")
+    buy_url = (best or {}).get("url") or source_link
+    out = {
+        "id": watch["id"],
+        "title": watch["title"],
+        "source": watch["source"],
+        "url": source_link,
+        "current_price": watch.get("last_price"),
+        "currency": watch.get("currency") or "USD",
+        "lowest_price": watch.get("lowest_price"),
+        "target_price": watch.get("target_price"),
+        "target_hit": bool(watch.get("target_hit")),
+        "best_store": best.get("store") if best else None,
+        "buy_url": buy_url,
+        "last_checked_at": watch.get("last_checked_at"),
+        "last_error": watch.get("last_error"),
+        "slick_query": watch.get("slick_query"),
+        "offers_count": len(offers),
+    }
+    if include_offers:
+        out["offers"] = offers
+    return out
+
+
+def check_watch_now(watch_id: int) -> tuple[dict, dict | None, list[dict]]:
+    watch = get_watch(watch_id)
+    if not watch:
+        raise ValueError("Watch not found")
+    event = refresh_price(watch_id, raise_errors=True)
+    deals = refresh_slick(watch_id)
+    fresh = get_watch(watch_id) or watch
+    if event or deals:
+        send_update_email(fresh, event, deals)
+    return fresh, event, deals
+
+
+# ---------------------------------------------------------------------------
+# MCP (Streamable HTTP, JSON-RPC 2.0)
+# ---------------------------------------------------------------------------
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+MCP_TOOLS = [
+    {
+        "name": "watchlist_add",
+        "description": (
+            "Add a product URL to the Watchlist. Board game and Amazon board game URLs route "
+            "through Board Game Oracle (Amazon plus 20+ board game shops); other store URLs use "
+            "direct price parsing. Sends a confirmation email and returns the new watch."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Full product page URL"},
+                "target_price": {"type": "number", "description": "Optional alert target price in USD"},
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "watchlist_list",
+        "description": "List watched products with current lowest price, best store, buy-now link, target, and last check.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_offers": {"type": "boolean", "description": "Include all store offers for each product"},
+            },
+        },
+    },
+    {
+        "name": "watchlist_check",
+        "description": "Refresh a watched product's price and Slickdeals matches now, sending an alert email if something changed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer", "description": "Watch id from watchlist_list"}},
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "watchlist_remove",
+        "description": "Remove a product from the Watchlist by id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer", "description": "Watch id from watchlist_list"}},
+            "required": ["id"],
+        },
+    },
+]
+
+
+def mcp_tool_result(data, *, is_error: bool = False) -> dict:
+    text = data if isinstance(data, str) else json.dumps(data, indent=2, ensure_ascii=False)
+    result = {"content": [{"type": "text", "text": text}], "isError": is_error}
+    if not is_error and isinstance(data, dict):
+        result["structuredContent"] = data
+    return result
+
+
+def mcp_call_tool(name: str, args: dict) -> dict:
+    if name == "watchlist_add":
+        url = str(args.get("url") or "").strip()
+        raw_target = args.get("target_price")
+        target = None
+        if raw_target is not None and raw_target != "":
+            try:
+                target = float(raw_target)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("target_price must be a number") from exc
+        watch = add_watch(url, target)
+        return watch_summary(watch, include_offers=True)
+    if name == "watchlist_list":
+        include = bool(args.get("include_offers"))
+        return {"watches": [watch_summary(w, include_offers=include) for w in list_watches()]}
+    if name == "watchlist_check":
+        try:
+            watch_id = int(args.get("id"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("id must be an integer") from exc
+        fresh, event, deals = check_watch_now(watch_id)
+        return {
+            "watch": watch_summary(fresh, include_offers=True),
+            "price_event": event,
+            "new_slickdeals": deals,
+        }
+    if name == "watchlist_remove":
+        try:
+            watch_id = int(args.get("id"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("id must be an integer") from exc
+        watch = get_watch(watch_id)
+        if not watch:
+            raise ValueError("Watch not found")
+        delete_watch(watch_id)
+        return {"removed": True, "id": watch_id, "title": watch["title"]}
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def mcp_dispatch(message) -> dict | None:
+    if isinstance(message, list):
+        out = []
+        for item in message:
+            res = mcp_dispatch(item)
+            if res is not None:
+                out.append(res)
+        return out or None
+    if not isinstance(message, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    mid = message.get("id")
+    method = message.get("method")
+    params = message.get("params") or {}
+    if not isinstance(params, dict):
+        params = {}
+    if isinstance(method, str) and method.startswith("notifications/"):
+        return None
+    try:
+        if method == "initialize":
+            requested = params.get("protocolVersion")
+            version = requested if isinstance(requested, str) and requested else MCP_PROTOCOL_VERSION
+            result = {
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "watchlist", "version": "1.0.0"},
+                "instructions": "Manage price watches. Add a product URL with watchlist_add; targets are optional. Alerts arrive by email.",
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": MCP_TOOLS}
+        elif method == "tools/call":
+            name = str(params.get("name") or "")
+            args = params.get("arguments") or {}
+            if not isinstance(args, dict):
+                args = {}
+            try:
+                result = mcp_tool_result(mcp_call_tool(name, args))
+            except Exception as exc:
+                result = mcp_tool_result(f"Error: {exc}", is_error=True)
+        elif method == "resources/list":
+            result = {"resources": []}
+        elif method == "prompts/list":
+            result = {"prompts": []}
+        else:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+    except Exception as exc:
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(exc)}}
+
+
 # ---------------------------------------------------------------------------
 # Email
 # ---------------------------------------------------------------------------
@@ -1227,19 +1420,54 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/healthz":
             self._send(200, "ok\n", "text/plain; charset=utf-8")
             return
+        if parsed.path == "/mcp":
+            self._send(405, "Use POST for the MCP endpoint\n", "text/plain; charset=utf-8", extra_headers={"Allow": "POST"})
+            return
         if parsed.path == "/":
             qs = urllib.parse.parse_qs(parsed.query)
             self._render(message=(qs.get("msg") or [None])[0], error=(qs.get("error") or [None])[0])
             return
         self._send(404, "Not found\n", "text/plain; charset=utf-8")
 
+    def _mcp_auth_ok(self) -> bool:
+        if not MCP_TOKEN:
+            return True
+        supplied = self.headers.get("Authorization", "")
+        if supplied.lower().startswith("bearer "):
+            supplied = supplied[7:].strip()
+        else:
+            supplied = self.headers.get("X-MCP-Token", "").strip()
+        return bool(supplied) and hmac.compare_digest(supplied, MCP_TOKEN)
+
+    def _handle_mcp(self, raw: str):
+        if not self._mcp_auth_ok():
+            body = {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized"}}
+            self._send(401, json.dumps(body), "application/json")
+            return
+        try:
+            message = json.loads(raw) if raw.strip() else None
+        except json.JSONDecodeError:
+            body = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+            self._send(400, json.dumps(body), "application/json")
+            return
+        response = mcp_dispatch(message)
+        if response is None:
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._send(200, json.dumps(response, ensure_ascii=False), "application/json")
+
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
         length = int(self.headers.get("Content-Length") or "0")
-        if length > 16384:
+        if length > 65536:
             self._send(413, "Payload too large\n", "text/plain; charset=utf-8")
             return
         raw = self.rfile.read(length).decode("utf-8", "replace")
+        if parsed.path == "/mcp":
+            self._handle_mcp(raw)
+            return
         form = urllib.parse.parse_qs(raw)
         cookie = self.headers.get("Cookie", "")
         m = re.search(r"(?:^|;\s*)wl_csrf=([A-Za-z0-9_-]+)", cookie)
@@ -1275,11 +1503,7 @@ class Handler(BaseHTTPRequestHandler):
                     delete_watch(watch_id)
                     self._redirect("/?" + urllib.parse.urlencode({"msg": "Removed watch"}))
                     return
-                event = refresh_price(watch_id, raise_errors=True)
-                deals = refresh_slick(watch_id)
-                fresh = get_watch(watch_id) or watch
-                if event or deals:
-                    send_update_email(fresh, event, deals)
+                fresh, _event, _deals = check_watch_now(watch_id)
                 price = fresh.get("last_price")
                 msg = f"Checked {fresh['title']}: lowest {money(price, fresh.get('currency') or 'USD')}" if price is not None else f"Checked {fresh['title']}: out of stock"
                 self._redirect("/?" + urllib.parse.urlencode({"msg": msg}))
