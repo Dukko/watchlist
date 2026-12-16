@@ -36,6 +36,26 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(meta["offers"][0]["price"], 19.99)
         self.assertEqual(meta["offers"][0]["availability"], "in_stock")
 
+    def test_local_store_match_threshold(self):
+        self.assertTrue(app.local_is_close(29.99, 29.99))
+        self.assertTrue(app.local_is_close(31.99, 29.99))
+        self.assertFalse(app.local_is_close(32.99, 29.99))
+        local_offer = {"local": True, "price": 31.99, "availability": "in_stock", "store": app.LOCAL_STORE_NAME}
+        other = {"price": 29.99, "availability": "in_stock", "store": "Other"}
+        _, close, best = app.local_match_state([local_offer, other])
+        self.assertTrue(close)
+        self.assertEqual(best, 29.99)
+        local_offer["availability"] = "out_of_stock"
+        _, close, _ = app.local_match_state([local_offer, other])
+        self.assertFalse(close)
+
+    def test_mcp_initialize_and_tools(self):
+        res = app.mcp_dispatch({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+        self.assertEqual(res["result"]["serverInfo"]["name"], "watchlist")
+        tools = app.mcp_dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        names = {t["name"] for t in tools["result"]["tools"]}
+        self.assertEqual(names, {"watchlist_add", "watchlist_list", "watchlist_check", "watchlist_remove"})
+
 
 if __name__ == "__main__":
     unittest.main()

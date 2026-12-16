@@ -94,6 +94,10 @@ NOTIFY_EMAILS = [x.strip() for x in os.environ.get("NOTIFY_EMAIL", "").split(","
 SCRAPER_URL = os.environ.get("SCRAPER_URL", SCRAPER_URL).strip()
 BASE_URL = os.environ.get("BASE_URL", BASE_URL).rstrip("/")
 MCP_TOKEN = os.environ.get("MCP_TOKEN", "").strip()
+LOCAL_STORE_NAME = os.environ.get("LOCAL_STORE_NAME", "All Systems Go Games").strip()
+LOCAL_STORE_BASE = os.environ.get("LOCAL_STORE_BASE", "https://allsystemsgo.games").strip().rstrip("/")
+LOCAL_STORE_MATCH_PERCENT = max(0.0, float(os.environ.get("LOCAL_STORE_MATCH_PERCENT", "5")))
+LOCAL_STORE_MATCH_ABS = max(0.0, float(os.environ.get("LOCAL_STORE_MATCH_ABS", "2")))
 PRICE_CHECK_MINUTES = max(5, int(os.environ.get("PRICE_CHECK_MINUTES", str(PRICE_CHECK_MINUTES))))
 SLICK_CHECK_MINUTES = max(5, int(os.environ.get("SLICK_CHECK_MINUTES", str(SLICK_CHECK_MINUTES))))
 MIN_DROP_PERCENT = max(0.0, float(os.environ.get("MIN_DROP_PERCENT", str(MIN_DROP_PERCENT))))
@@ -163,6 +167,9 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_watches_active ON watches(active);
             """
         )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(watches)").fetchall()}
+        if "local_handle" not in cols:
+            conn.execute("ALTER TABLE watches ADD COLUMN local_handle TEXT")
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +534,184 @@ def bgo_url(item: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Local store (Shopify, e.g. All Systems Go Games)
+# ---------------------------------------------------------------------------
+
+def unwrap_json_response(text: str):
+    """The browser scraper wraps JSON in <html><body><pre>...</pre>."""
+    m = re.search(r"<pre[^>]*>(.*?)</pre>", text, flags=re.I | re.S)
+    raw = html_lib.unescape(m.group(1)) if m else text
+    return json.loads(raw)
+
+
+def local_fetch_product(handle: str) -> dict | None:
+    if not LOCAL_STORE_BASE or not handle:
+        return None
+    url = f"{LOCAL_STORE_BASE}/products/{urllib.parse.quote(handle)}.js"
+    try:
+        text = fetch_via_scraper(url)
+        data = unwrap_json_response(text)
+        if isinstance(data, dict) and data.get("title") and isinstance(data.get("variants"), list):
+            return data
+    except Exception as exc:
+        log.debug("Local store product lookup failed for %s: %s", handle, exc)
+    return None
+
+
+def local_suggest_products(query: str) -> list[dict]:
+    if not LOCAL_STORE_BASE or not query:
+        return []
+    params = {
+        "q": query,
+        "resources[type]": "product",
+        "resources[limit]": "10",
+    }
+    url = f"{LOCAL_STORE_BASE}/search/suggest.json?{urllib.parse.urlencode(params)}"
+    try:
+        text = fetch_via_scraper(url)
+        data = unwrap_json_response(text)
+        products = data.get("resources", {}).get("results", {}).get("products", [])
+        return products if isinstance(products, list) else []
+    except Exception as exc:
+        log.debug("Local store search failed for %s: %s", query, exc)
+        return []
+
+
+def local_offer_from_product(data: dict, handle: str) -> dict | None:
+    variants = data.get("variants") or []
+    usable = []
+    in_stock_prices = []
+    for v in variants:
+        if not isinstance(v, dict):
+            continue
+        raw_price = v.get("price")
+        try:
+            if isinstance(raw_price, (int, float)):
+                # Shopify .js endpoint reports cents.
+                price = float(raw_price) / 100.0
+            else:
+                price = parse_price(raw_price)
+        except Exception:
+            price = None
+        if not price:
+            continue
+        usable.append(price)
+        if v.get("available"):
+            in_stock_prices.append(price)
+    if not usable:
+        return None
+    price = min(in_stock_prices) if in_stock_prices else min(usable)
+    return {
+        "store": LOCAL_STORE_NAME,
+        "price": price,
+        "currency": "USD",
+        "availability": "in_stock" if in_stock_prices else "out_of_stock",
+        "shipping": None,
+        "url": f"{LOCAL_STORE_BASE}/products/{handle}",
+        "local": True,
+    }
+
+
+def local_offer_from_suggest(data: dict, handle: str) -> dict | None:
+    price = parse_price(data.get("price") or data.get("price_min"))
+    if not price:
+        return None
+    return {
+        "store": LOCAL_STORE_NAME,
+        "price": price,
+        "currency": "USD",
+        "availability": "in_stock" if data.get("available") else "out_of_stock",
+        "shipping": None,
+        "url": f"{LOCAL_STORE_BASE}/products/{handle}",
+        "local": True,
+    }
+
+
+def local_handle_candidates(title: str, source_url: str | None) -> list[str]:
+    candidates: list[str] = []
+    if source_url:
+        path = urllib.parse.urlsplit(source_url).path.rstrip("/")
+        slug = path.rsplit("/", 1)[-1] if path else ""
+        if slug:
+            candidates.append(slug)
+    cleaned = clean_title(title)
+    candidates.append("-".join(tokenize(cleaned)))
+    base = re.sub(r"\s*\([^)]*\)\s*$", "", cleaned).strip()
+    candidates.append("-".join(tokenize(base)))
+    out = []
+    for c in candidates:
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def local_lookup(title: str, source_url: str | None, cached_handle: str | None = None, watch_id: int | None = None) -> tuple[dict | None, str | None]:
+    if not LOCAL_STORE_BASE:
+        return None, cached_handle
+    target = normalized_title(title)
+    handles = []
+    if cached_handle:
+        handles.append(cached_handle)
+    handles.extend(h for h in local_handle_candidates(title, source_url) if h not in handles)
+    found_handle = None
+    offer = None
+    for handle in handles:
+        data = local_fetch_product(handle)
+        if data and normalized_title(str(data.get("title") or "")) == target:
+            offer = local_offer_from_product(data, handle)
+            if offer is not None:
+                found_handle = handle
+                break
+    if offer is None:
+        queries = [clean_title(title)]
+        base = re.sub(r"\s*\([^)]*\)", "", clean_title(title)).strip()
+        if base and base not in queries:
+            queries.append(base)
+        for query in queries:
+            for p in local_suggest_products(query):
+                if not isinstance(p, dict):
+                    continue
+                if normalized_title(str(p.get("title") or "")) != target:
+                    continue
+                handle = str(p.get("handle") or "")
+                if not handle:
+                    continue
+                offer = local_offer_from_suggest(p, handle)
+                if offer is not None:
+                    found_handle = handle
+                    break
+            if offer is not None:
+                break
+    if watch_id is not None and found_handle and found_handle != (cached_handle or None):
+        with db() as conn:
+            conn.execute("UPDATE watches SET local_handle=? WHERE id=?", (found_handle, watch_id))
+    return offer, found_handle
+
+
+def local_is_close(local_price: float, best_other_price: float) -> bool:
+    if local_price is None or best_other_price is None:
+        return False
+    if local_price <= best_other_price + 0.005:
+        return True
+    tolerance = max(LOCAL_STORE_MATCH_ABS, best_other_price * LOCAL_STORE_MATCH_PERCENT / 100.0)
+    return (local_price - best_other_price) <= tolerance + 0.005
+
+
+def local_match_state(offers: list[dict]) -> tuple[dict | None, bool, float | None]:
+    local = next((o for o in offers if o.get("local") or o.get("store") == LOCAL_STORE_NAME), None)
+    if not local or not availability_ok(local.get("availability", "in_stock")):
+        return local, False, None
+    local_price = parse_price(local.get("price"))
+    if not local_price:
+        return local, False, None
+    other_offers = [o for o in offers if not (o.get("local") or o.get("store") == LOCAL_STORE_NAME)]
+    best_other, _ = current_lowest(other_offers)
+    if best_other is None:
+        return local, True, None
+    return local, local_is_close(float(local_price), float(best_other)), float(best_other)
+
+
+# ---------------------------------------------------------------------------
 # Slickdeals
 # ---------------------------------------------------------------------------
 
@@ -613,6 +798,11 @@ def refresh_price(watch_id: int, *, raise_errors: bool = False) -> dict | None:
     try:
         if watch["source"] == "boardgameoracle":
             offers = bgo_offers(watch["source_ref"])
+            local_offer, _lh = local_lookup(
+                watch["title"], watch.get("source_url"), watch.get("local_handle"), watch_id=watch_id
+            )
+            if local_offer:
+                offers = sort_offers(list(offers) + [local_offer])
         else:
             html = fetch_page_html(watch["source_url"])
             meta = extract_metadata(html, watch["source_url"])
@@ -623,6 +813,7 @@ def refresh_price(watch_id: int, *, raise_errors: bool = False) -> dict | None:
         old_last = watch["last_price"]
         old_lowest = watch["lowest_price"]
         old_target_hit = bool(watch["target_hit"])
+        old_offers = json.loads(watch.get("last_offers") or "[]")
         target_price = watch["target_price"]
 
         new_low = False
@@ -650,6 +841,19 @@ def refresh_price(watch_id: int, *, raise_errors: bool = False) -> dict | None:
             reason = "drop"
         elif target_crossed:
             reason = "target"
+        old_local, old_local_match, old_other = local_match_state(old_offers)
+        new_local, new_local_match, new_other = local_match_state(offers)
+        local_new_alert = bool(
+            new_local_match
+            and new_local
+            and (
+                not old_local_match
+                or old_local is None
+                or abs(float(old_local.get("price") or 0) - float(new_local.get("price") or 0)) > 0.005
+            )
+        )
+        if reason is None and local_new_alert:
+            reason = "local_match"
 
         with db() as conn:
             conn.execute(
@@ -674,6 +878,9 @@ def refresh_price(watch_id: int, *, raise_errors: bool = False) -> dict | None:
             "best_offer": best_offer,
             "offers": offers,
             "target_price": target_price,
+            "local_match": local_new_alert,
+            "local_offer": new_local,
+            "best_other_price": new_other,
         }
     except Exception as exc:
         with db() as conn:
@@ -803,6 +1010,12 @@ def add_watch(url: str, target_price: float | None = None, forced_bgo_item: dict
     if find_duplicate(source, ref):
         raise ValueError("That product is already on your watchlist")
 
+    local_handle = None
+    if source == "boardgameoracle":
+        local_offer, local_handle = local_lookup(title, source_url, None, None)
+        if local_offer:
+            offers = sort_offers(offers + [local_offer])
+
     current, _best = current_lowest(offers)
     terms = slick_terms(title)
     query = slick_query(terms)
@@ -813,12 +1026,12 @@ def add_watch(url: str, target_price: float | None = None, forced_bgo_item: dict
             """INSERT INTO watches
                (input_url, source, source_ref, source_url, title, currency, target_price,
                 lowest_price, last_price, last_offers, target_hit, last_checked_at,
-                slick_query, slick_terms, last_slick_checked_at, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                slick_query, slick_terms, last_slick_checked_at, created_at, local_handle)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 url, source, ref, source_url, title, currency, target_price,
                 current, current, json.dumps(offers), 1 if target_hit else 0, now,
-                query, json.dumps(terms), None, now,
+                query, json.dumps(terms), None, now, local_handle,
             ),
         )
         watch_id = int(cur.lastrowid)
@@ -870,6 +1083,16 @@ def watch_summary(watch: dict, *, include_offers: bool = False) -> dict:
         "slick_query": watch.get("slick_query"),
         "offers_count": len(offers),
     }
+    local_offer, local_close, local_best_other = local_match_state(offers)
+    if local_offer:
+        out["local_offer"] = {
+            "store": local_offer.get("store"),
+            "price": local_offer.get("price"),
+            "availability": local_offer.get("availability"),
+            "url": local_offer.get("url"),
+            "close_to_best": local_close,
+            "best_other_price": local_best_other,
+        }
     if include_offers:
         out["offers"] = offers
     return out
@@ -1099,6 +1322,26 @@ def wrap_email(title: str, intro: str, watch: dict, offers: list[dict], current:
     link = watch.get("source_url") or watch.get("input_url") or BASE_URL
     best_offer = sort_offers(offers)[0] if offers else None
     buy_url = (best_offer or {}).get("url") or link
+    local_offer, local_close, local_best_other = local_match_state(offers)
+    local_html = ""
+    local_text = ""
+    if local_offer:
+        local_price = parse_price(local_offer.get("price"))
+        local_url = str(local_offer.get("url") or "")
+        if availability_ok(local_offer.get("availability", "in_stock")) and local_price:
+            tag = ""
+            if local_close:
+                if local_best_other is None or float(local_price) <= float(local_best_other) + 0.005:
+                    tag = ", price match or better than best"
+                else:
+                    tag = f", close to best {money(local_best_other)}"
+            local_html = f"<br><strong>Local store ({html_lib.escape(LOCAL_STORE_NAME)}):</strong> {html_lib.escape(money(local_price))} in stock{html_lib.escape(tag)}"
+            if local_url:
+                local_html += f' <a href="{html_lib.escape(local_url)}">Buy local</a>'
+            local_text = f"Local store ({LOCAL_STORE_NAME}): {money(local_price)} in stock{tag}" + (f" - {local_url}" if local_url else "")
+        else:
+            local_html = f"<br><strong>Local store ({html_lib.escape(LOCAL_STORE_NAME)}):</strong> out of stock"
+            local_text = f"Local store ({LOCAL_STORE_NAME}): out of stock"
     esc = html_lib.escape
     text_parts = [f"{title}", "", intro]
     if extra_lines:
@@ -1107,6 +1350,8 @@ def wrap_email(title: str, intro: str, watch: dict, offers: list[dict], current:
     text_parts.append(f"Current lowest: {money(current, watch.get('currency') or 'USD')}")
     if current is not None:
         text_parts.append(f"Buy now: {buy_url}")
+    if local_text:
+        text_parts.append(local_text)
     if watch.get("target_price") is not None:
         text_parts.append(f"Target price: {money(watch['target_price'], watch.get('currency') or 'USD')}")
     text_parts.append("")
@@ -1125,11 +1370,12 @@ def wrap_email(title: str, intro: str, watch: dict, offers: list[dict], current:
     for o in sort_offers(offers)[:12]:
         ship = str(o.get("shipping") or "")
         sold_out = "" if availability_ok(o.get("availability", "in_stock")) else " out of stock"
+        store_name = str(o.get("store") or "Store") + (" (local)" if o.get("local") else "")
         buy = ""
         if availability_ok(o.get("availability", "in_stock")) and o.get("url"):
             buy = f"<a href=\"{esc(str(o['url']))}\">Buy</a>"
         rows_list.append(
-            f"<tr><td style='padding:4px 10px 4px 0'>{esc(str(o.get('store') or 'Store'))}</td>"
+            f"<tr><td style='padding:4px 10px 4px 0'>{esc(store_name)}</td>"
             f"<td style='padding:4px 10px 4px 0'><strong>{esc(money(o.get('price'), o.get('currency') or 'USD'))}</strong></td>"
             f"<td style='padding:4px 10px 4px 0;color:#667085'>{esc(ship)}{esc(sold_out)}</td>"
             f"<td style='padding:4px 0'>{buy}</td></tr>"
@@ -1145,6 +1391,7 @@ def wrap_email(title: str, intro: str, watch: dict, offers: list[dict], current:
 <p style="margin:0 0 12px">{esc(intro)}</p>
 <p style="margin:0 0 12px"><strong>Current lowest:</strong> {esc(money(current, watch.get('currency') or 'USD'))}
 {f' <a href="{esc(buy_url)}">Buy now</a>' if current is not None else ''}
+{local_html}
 {f"""<br><strong>Target price:</strong> {esc(money(watch['target_price'], watch.get('currency') or 'USD'))}""" if watch.get('target_price') is not None else ''}</p>
 <table style="border-collapse:collapse;font-size:14px">{rows}</table>
 {deals_html}
@@ -1177,6 +1424,15 @@ def send_update_email(watch: dict, event: dict | None, deals: list[dict]) -> Non
         elif reason == "target":
             title = f"Target hit: {watch['title']} is {money(new_price, currency)}"
             intro = f"The price hit your target of {money(watch.get('target_price'), currency)}."
+        elif reason == "local_match":
+            local = event.get("local_offer") or {}
+            local_price = local.get("price")
+            best_other = event.get("best_other_price")
+            title = f"Local store match: {watch['title']} is {money(local_price, currency)} at {LOCAL_STORE_NAME}"
+            intro = f"{LOCAL_STORE_NAME} has it in stock for {money(local_price, currency)}"
+            if best_other is not None:
+                intro += f", close to the best price elsewhere of {money(best_other, currency)}"
+            intro += "."
         else:
             title = f"Back in stock: {watch['title']} at {money(new_price, currency)}"
             intro = "A tracked offer is available again."
@@ -1328,11 +1584,20 @@ def page_html(message: str | None = None, error: str | None = None, csrf: str = 
         if target is not None:
             hit = bool(w.get("target_hit"))
             price_bits.append(f'<span>target {esc(money(target, w.get("currency") or "USD"))}{" (hit)" if hit else ""}</span>')
+        local_offer, local_close, _local_best_other = local_match_state(offers)
+        if local_offer:
+            if availability_ok(local_offer.get("availability", "in_stock")) and parse_price(local_offer.get("price")):
+                local_label = f'<a href="{esc(str(local_offer.get("url") or "#"))}" target="_blank" rel="noopener noreferrer">{esc(LOCAL_STORE_NAME)}</a>: {esc(money(local_offer.get("price"), local_offer.get("currency") or "USD"))}'
+                if local_close:
+                    local_label += " (close to best)"
+            else:
+                local_label = f"{esc(LOCAL_STORE_NAME)}: out of stock"
+            price_bits.append(f'<span>local {local_label}</span>')
         offer_html = ""
         if offers:
             offer_lis = []
             for o in sort_offers(offers)[:25]:
-                store_name = str(o.get('store') or 'Store')
+                store_name = str(o.get('store') or 'Store') + (" (local)" if o.get("local") else "")
                 if o.get('url'):
                     store_html = f'<a href="{esc(str(o["url"]))}" target="_blank" rel="noopener noreferrer">{esc(store_name)}</a>'
                 else:
