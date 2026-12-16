@@ -226,6 +226,39 @@ class FeatureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             app.restore_watch(token)
 
+    def test_purchase_state_roundtrip_and_page(self):
+        wid = self._insert_watch(notes="Gift for Sam")
+        updated = app.update_purchased(wid, True)
+        self.assertTrue(updated["purchased_at"])
+        self.assertTrue(app.watch_summary(updated)["purchased"])
+        html = app.page_html(csrf="tok")
+        for needle in ('data-tab="purchased"', 'data-purchased="1"', "tag-purchased", "Mark not purchased"):
+            self.assertIn(needle, html, needle)
+        self.assertNotIn("tag-hit", html)
+        token = app.delete_watch(wid)
+        new_id, _title = app.restore_watch(token)
+        self.assertTrue(app.get_watch(new_id)["purchased_at"])
+        cleared = app.update_purchased(new_id, False)
+        self.assertIsNone(cleared["purchased_at"])
+        self.assertIn("Mark purchased", app.page_html(csrf="tok"))
+        with self.assertRaises(ValueError):
+            app.update_purchased(99999, True)
+
+    def test_purchased_watch_skips_update_email(self):
+        wid = self._insert_watch()
+        app.update_purchased(wid, True)
+        event = {"reason": "target", "new_price": 18.99, "old_price": 20.0}
+        with (
+            mock.patch.object(app, "refresh_price", return_value=event),
+            mock.patch.object(app, "refresh_slick", return_value=[]),
+            mock.patch.object(app, "send_update_email") as send,
+        ):
+            app.check_watch_now(wid)
+            send.assert_not_called()
+            app.update_purchased(wid, False)
+            app.check_watch_now(wid)
+            send.assert_called_once()
+
     def test_refresh_records_history_only_when_price_changes(self):
         wid = self._insert_watch(
             title="Sample Widget",
@@ -286,7 +319,8 @@ class FeatureTests(unittest.TestCase):
             "Price trail", "Save note", "Target hit", "Local match", "Slickdeals matches",
             'class="trail-chart"', 'action="/restore/undo-token"', 'data-localmatch="1"',
             'data-price="18.99"', 'data-gap="1.01"', "Gift for Sam",
-            'href="/app.css"', 'src="/app.js"',
+            'href="/app.css"', 'src="/app.js"', 'href="/favicon.svg"',
+            'data-tab="purchased"', "Mark purchased", 'data-purchased="0"',
         ):
             self.assertIn(needle, html, needle)
         self.assertIn(f'id="watch-{wid}"', html)
@@ -360,6 +394,10 @@ class HandlerTests(unittest.TestCase):
         status, headers, body = self._request("GET", "/fonts/barlow-400.woff2")
         self.assertEqual(status, 200)
         self.assertEqual(headers["content-type"], "font/woff2")
+        status, headers, body = self._request("GET", "/favicon.svg")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "image/svg+xml")
+        self.assertIn(b"<svg", body)
         status, headers, body = self._request("GET", "/refresh-status")
         self.assertEqual(status, 200)
         self.assertIn("running", json.loads(body))
@@ -392,6 +430,21 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(status, 303)
         self.assertIn("msg=Note+saved", headers["location"])
         self.assertEqual(app.get_watch(self.wid)["notes"], "Pick up at the shop")
+
+        status, headers, _ = self._request(
+            "POST", f"/purchased/{self.wid}",
+            {"csrf": csrf, "purchased": "1", "next": "/?tab=purchased"}, cookie,
+        )
+        self.assertEqual(status, 303)
+        self.assertIn("msg=Marked", headers["location"])
+        self.assertIn("tab=purchased", headers["location"])
+        self.assertIsNotNone(app.get_watch(self.wid)["purchased_at"])
+        status, headers, _ = self._request(
+            "POST", f"/purchased/{self.wid}",
+            {"csrf": csrf, "purchased": "0", "next": "/"}, cookie,
+        )
+        self.assertEqual(status, 303)
+        self.assertIsNone(app.get_watch(self.wid)["purchased_at"])
 
         status, headers, _ = self._request("POST", f"/delete/{self.wid}", {"csrf": csrf, "next": "/"}, cookie)
         self.assertEqual(status, 303)

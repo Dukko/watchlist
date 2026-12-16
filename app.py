@@ -1225,6 +1225,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE watches ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
         if "extra_urls" not in cols:
             conn.execute("ALTER TABLE watches ADD COLUMN extra_urls TEXT NOT NULL DEFAULT '[]'")
+        if "purchased_at" not in cols:
+            conn.execute("ALTER TABLE watches ADD COLUMN purchased_at TEXT")
         # Existing watches predate price history; their last known price is the real baseline.
         for row in conn.execute(
             "SELECT id, last_price, last_checked_at, created_at FROM watches WHERE last_price IS NOT NULL"
@@ -2620,7 +2622,7 @@ def restore_watch(token: str) -> tuple[int, str]:
             "target_price", "lowest_price", "last_price", "last_offers", "target_hit",
             "last_checked_at", "last_error", "slick_query", "slick_terms",
             "last_slick_checked_at", "created_at", "active", "local_handle", "notes",
-            "extra_urls",
+            "extra_urls", "purchased_at",
         ]
         values = [watch.get(col) for col in columns]
         values[columns.index("extra_urls")] = watch.get("extra_urls") or "[]"
@@ -2676,6 +2678,18 @@ def update_note(watch_id: int, note: str) -> dict:
     return get_watch(watch_id) or watch
 
 
+def update_purchased(watch_id: int, purchased: bool) -> dict:
+    watch = get_watch(watch_id)
+    if not watch:
+        raise ValueError("Watch not found")
+    with db() as conn:
+        conn.execute(
+            "UPDATE watches SET purchased_at=? WHERE id=?",
+            (iso_now() if purchased else None, watch_id),
+        )
+    return get_watch(watch_id) or watch
+
+
 def price_history(watch_id: int, limit: int = 80) -> list[dict]:
     with db() as conn:
         rows = conn.execute(
@@ -2722,6 +2736,8 @@ def watch_summary(watch: dict, *, include_offers: bool = False) -> dict:
         "lowest_price": watch.get("lowest_price"),
         "target_price": watch.get("target_price"),
         "target_hit": bool(watch.get("target_hit")),
+        "purchased": bool(watch.get("purchased_at")),
+        "purchased_at": watch.get("purchased_at"),
         "best_store": best.get("store") if best else None,
         "buy_url": buy_url,
         "last_checked_at": watch.get("last_checked_at"),
@@ -2754,7 +2770,7 @@ def check_watch_now(watch_id: int) -> tuple[dict, dict | None, list[dict]]:
     event = refresh_price(watch_id, raise_errors=True)
     deals = refresh_slick(watch_id)
     fresh = get_watch(watch_id) or watch
-    if event or deals:
+    if (event or deals) and not fresh.get("purchased_at"):
         send_update_email(fresh, event, deals)
     return fresh, event, deals
 
@@ -3195,7 +3211,7 @@ def worker_tick() -> None:
             deals = refresh_slick(watch["id"])
         if event or deals:
             fresh = get_watch(watch["id"])
-            if fresh:
+            if fresh and not fresh.get("purchased_at"):
                 try:
                     send_update_email(fresh, event, deals)
                 except Exception as exc:
@@ -3215,6 +3231,16 @@ def worker_loop() -> None:
 # ---------------------------------------------------------------------------
 # Web UI
 # ---------------------------------------------------------------------------
+
+FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    '<rect width="64" height="64" rx="13" fill="#111813"/>'
+    '<g transform="translate(12 12) scale(1.7)" fill="none" stroke="#d9ff43" '
+    'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M20.6 13.4 11 3H4v7l9.6 10.4a2 2 0 0 0 2.8 0l4.2-4.2a2 2 0 0 0 0-2.8Z"/>'
+    '<circle cx="7.5" cy="7.5" r="1.4" fill="#d9ff43" stroke="none"/>'
+    '</g></svg>'
+)
 
 ICONS = {
     "tag": '<path d="M20.6 13.4 11 3H4v7l9.6 10.4a2 2 0 0 0 2.8 0l4.2-4.2a2 2 0 0 0 0-2.8Z"/><circle cx="7.5" cy="7.5" r="1.2" fill="currentColor" stroke="none"/>',
@@ -3498,6 +3524,7 @@ def build_watch_card(watch: dict, csrf: str, next_path: str) -> tuple[str, dict]
     lowest = watch.get("lowest_price")
     target = watch.get("target_price")
     notes = str(watch.get("notes") or "")
+    purchased = bool(watch.get("purchased_at"))
     best_price, best_offer = current_lowest(offers)
     best_store = str(best_offer.get("store") or "") if (best_offer and current is not None) else ""
     source_link = safe_url(watch.get("source_url") or watch.get("input_url"))
@@ -3515,17 +3542,20 @@ def build_watch_card(watch: dict, csrf: str, next_path: str) -> tuple[str, dict]
     hit = bool(target is not None and current is not None and float(current) <= float(target) + 1e-9)
 
     tags = [f'<span class="tag tag-source">{esc(source_label)}</span>']
-    if hit:
-        tags.append('<span class="tag tag-hit">Target hit</span>')
-    if local_in_stock:
-        if local_match:
-            tags.append('<span class="tag tag-local">Local match</span>')
-        else:
-            delta = None if local_best_other is None else float(local_price) - float(local_best_other)
-            label = f"Local +{money(delta, currency)}" if (delta is not None and delta > 0.005) else "Local store"
-            tags.append(f'<span class="tag tag-local-info">{esc(label)}</span>')
-    if deals:
-        tags.append(f'<span class="tag tag-deals">{len(deals)} Slickdeals match{"" if len(deals) == 1 else "es"}</span>')
+    if purchased:
+        tags.append('<span class="tag tag-purchased">Purchased</span>')
+    else:
+        if hit:
+            tags.append('<span class="tag tag-hit">Target hit</span>')
+        if local_in_stock:
+            if local_match:
+                tags.append('<span class="tag tag-local">Local match</span>')
+            else:
+                delta = None if local_best_other is None else float(local_price) - float(local_best_other)
+                label = f"Local +{money(delta, currency)}" if (delta is not None and delta > 0.005) else "Local store"
+                tags.append(f'<span class="tag tag-local-info">{esc(label)}</span>')
+        if deals:
+            tags.append(f'<span class="tag tag-deals">{len(deals)} Slickdeals match{"" if len(deals) == 1 else "es"}</span>')
     if watch.get("last_error"):
         tags.append('<span class="tag tag-error">Check failed</span>')
 
@@ -3536,6 +3566,10 @@ def build_watch_card(watch: dict, csrf: str, next_path: str) -> tuple[str, dict]
     if current is not None and lowest is not None and float(lowest) < float(current) - 0.005:
         meta_bits.append(f'<span class="meta-sep">all-time low {esc(money(lowest, currency))}</span>')
 
+    if purchased:
+        meta_bits.append(
+            f'<span class="meta-sep" title="{esc(fmt_when(watch.get("purchased_at")))}">bought {esc(fmt_day(watch.get("purchased_at")))}</span>'
+        )
     if current is not None:
         price_value = f'<div class="price-value">{price_html(current, currency)}</div>'
         price_sub = f'at {esc(best_store)}' if best_store else "lowest in-stock offer"
@@ -3628,11 +3662,21 @@ def build_watch_card(watch: dict, csrf: str, next_path: str) -> tuple[str, dict]
         f'<span>{icon("note", "icon-sm")} {"Note saved" if notes else "Add note"}</span>'
         + (f'<span>{icon("deals", "icon-sm")} {len(deals)} deal{"" if len(deals) == 1 else "s"}</span>' if deals else "")
     )
-    buy_label = "Buy now" if current is not None else "View product"
-    card_html = f"""<article class="watch" id="watch-{wid}" data-watch
+    buy_label = "View product" if (purchased or current is None) else "Buy now"
+    purchase_form = (
+        f'<form method="post" action="/purchased/{wid}" class="purchase-form">'
+        f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+        f'<input type="hidden" name="next" value="{esc(next_path)}">'
+        f'<input type="hidden" name="purchased" value="{"0" if purchased else "1"}">'
+        f'<button class="link-action" type="submit" data-busy="Saving…">{icon("check")} '
+        f'{"Mark not purchased" if purchased else "Mark purchased"}</button>'
+        f'</form>'
+    )
+    card_html = f"""<article class="watch{' is-purchased' if purchased else ''}" id="watch-{wid}" data-watch
   data-id="{wid}" data-title="{esc(title)}" data-search="{esc(search_blob)}"
   data-source="{esc(watch['source'])}" data-price="{data_price}" data-gap="{data_gap}"
   data-hit="{1 if hit else 0}" data-local="{1 if local_in_stock else 0}" data-localmatch="{1 if local_match else 0}"
+  data-purchased="{1 if purchased else 0}"
   data-deals="{len(deals)}" data-error="{1 if watch.get('last_error') else 0}"
   data-checked="{esc(str(watch.get('last_checked_at') or ''))}" data-created="{esc(str(watch.get('created_at') or ''))}">
   <div class="watch-main">
@@ -3650,10 +3694,13 @@ def build_watch_card(watch: dict, csrf: str, next_path: str) -> tuple[str, dict]
     <div class="watch-buy">
       <div class="target-wrap">
         <div class="target-line">{target_html}</div>
-        <details class="mini-edit">
-          <summary>{icon("edit")} Edit target</summary>
-          {target_form}
-        </details>
+        <div class="mini-actions">
+          <details class="mini-edit">
+            <summary>{icon("edit")} Edit target</summary>
+            {target_form}
+          </details>
+          {purchase_form}
+        </div>
       </div>
       <div class="buy-row">
         <a class="btn-buy" href="{esc(buy_url)}" target="_blank" rel="noopener noreferrer">{buy_label} {icon("external")}</a>
@@ -3699,6 +3746,7 @@ def build_watch_card(watch: dict, csrf: str, next_path: str) -> tuple[str, dict]
         "hit": hit,
         "local": local_in_stock,
         "local_match": local_match,
+        "purchased": purchased,
         "deals": len(deals) > 0,
         "error": bool(watch.get("last_error")),
         "source": watch["source"],
@@ -3724,6 +3772,7 @@ def page_html(
     hit_count = sum(1 for i in infos if i["hit"])
     local_count = sum(1 for i in infos if i["local"])
     deals_count = sum(1 for i in infos if i["deals"])
+    purchased_count = sum(1 for i in infos if i["purchased"])
     error_count = sum(1 for i in infos if i["error"])
     source_bgo = sum(1 for i in infos if i["source"] == "boardgameoracle")
     source_direct = sum(1 for i in infos if i["source"] == "direct")
@@ -3803,7 +3852,9 @@ def page_html(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#111813">
 <title>Watchlist</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
@@ -3838,6 +3889,7 @@ def page_html(
         <button class="rail-item" type="button" data-tab="hit" aria-pressed="false"><span>Target hit</span><b>{hit_count}</b></button>
         <button class="rail-item" type="button" data-tab="local" aria-pressed="false"><span>Local store</span><b>{local_count}</b></button>
         <button class="rail-item" type="button" data-tab="deals" aria-pressed="false"><span>Slickdeals matches</span><b>{deals_count}</b></button>
+        <button class="rail-item" type="button" data-tab="purchased" aria-pressed="false"><span>Purchased</span><b>{purchased_count}</b></button>
         <button class="rail-item" type="button" data-tab="error" aria-pressed="false"><span>Needs attention</span><b>{error_count}</b></button>
       </div>
     </div>
@@ -4025,6 +4077,8 @@ svg{display:block}
 .watch{position:relative;background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);transition:border-color .15s,box-shadow .15s}
 .watch:hover{border-color:var(--muted)}
 .watch[hidden]{display:none}
+.watch.is-purchased{background:var(--paper-2)}
+.watch.is-purchased .price-value{color:var(--muted)}
 .watch-main{display:grid;grid-template-columns:minmax(0,1fr) 194px 224px;align-items:stretch;min-height:90px}
 .watch-id{padding:12px 14px 11px 16px;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:4px}
 .tag-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-bottom:2px}
@@ -4033,6 +4087,7 @@ svg{display:block}
 .tag-hit,.tag-local{background:var(--flag);color:var(--flag-ink);border-color:#b8dc2e}
 .tag-local-info{background:var(--info-bg);color:var(--info);letter-spacing:.06em}
 .tag-deals{background:transparent;border-color:var(--line);color:var(--ink-2);letter-spacing:.06em}
+.tag-purchased{background:var(--ink);color:var(--paper);letter-spacing:.09em}
 .tag-error{background:var(--alert);color:var(--alert-text);letter-spacing:.07em}
 .watch-title{margin:0;font:700 19px/1.15 var(--font-cond);letter-spacing:.005em;overflow-wrap:anywhere;text-wrap:balance}
 .watch-title a{text-decoration:none}
@@ -4059,6 +4114,12 @@ svg{display:block}
 .mini-edit summary:hover{color:var(--ink)}
 .mini-edit[open] summary{color:var(--ink)}
 .mini-edit summary svg{width:13px;height:13px}
+.mini-actions{display:flex;align-items:flex-start;flex-wrap:wrap;gap:0 12px;margin-top:1px}
+.mini-actions .mini-edit{margin-top:0}
+.mini-actions form{margin:0}
+.link-action{display:inline-flex;align-items:center;gap:4px;background:transparent;border:0;padding:2px 0;color:var(--muted);font:600 12px/1.35 var(--font-body);cursor:pointer}
+.link-action:hover{color:var(--ink);text-decoration:underline;text-underline-offset:2px}
+.link-action svg{width:13px;height:13px}
 .mini-edit-form{display:flex;align-items:center;gap:5px;margin-top:4px}
 .mini-edit-form input{width:92px;height:29px;border:1px solid var(--line);border-radius:3px;background:var(--paper-2);padding:0 7px;font-size:12.5px}
 .mini-edit-form input:focus{outline:2px solid var(--focus);outline-offset:-1px}
@@ -4273,6 +4334,7 @@ JS = r"""(() => {
     hit: 'Target hit',
     local: 'Local store',
     deals: 'Slickdeals matches',
+    purchased: 'Purchased',
     error: 'Needs attention'
   };
   const state = { q: '', tab: 'all', source: 'all', sort: 'priority' };
@@ -4326,6 +4388,9 @@ JS = r"""(() => {
         return (da.title || '').localeCompare(db.title || '', undefined, { sensitivity: 'base' });
       case 'priority':
       default: {
+        const boughtA = da.purchased === '1' ? 1 : 0;
+        const boughtB = db.purchased === '1' ? 1 : 0;
+        if (boughtA !== boughtB) return boughtA - boughtB;
         const hitDiff = Number(db.hit) - Number(da.hit);
         if (hitDiff) return hitDiff;
         const localDiff = Number(db.localmatch) - Number(da.localmatch);
@@ -4350,6 +4415,7 @@ JS = r"""(() => {
     if (state.tab === 'hit' && d.hit !== '1') return false;
     if (state.tab === 'local' && d.local !== '1') return false;
     if (state.tab === 'deals' && Number(d.deals || 0) < 1) return false;
+    if (state.tab === 'purchased' && d.purchased !== '1') return false;
     if (state.tab === 'error' && d.error !== '1') return false;
     if (state.source !== 'all' && d.source !== state.source) return false;
     return true;
@@ -4585,6 +4651,14 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/mcp":
             self._send(405, "Use POST for the MCP endpoint\n", "text/plain; charset=utf-8", extra_headers={"Allow": "POST"})
             return
+        if parsed.path == "/favicon.svg":
+            self._send(
+                200,
+                FAVICON_SVG,
+                "image/svg+xml",
+                extra_headers={"Cache-Control": "public, max-age=86400"},
+            )
+            return
         if parsed.path == "/app.css":
             self._send(200, CSS, "text/css; charset=utf-8", extra_headers={"Cache-Control": "public, max-age=300"})
             return
@@ -4726,7 +4800,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         action, _, raw_id = path.lstrip("/").partition("/")
-        if action in ("check", "delete", "target", "note") and raw_id:
+        if action in ("check", "delete", "target", "note", "purchased") and raw_id:
             try:
                 watch_id = int(raw_id)
             except ValueError:
@@ -4760,6 +4834,12 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "note":
                     update_note(watch_id, (form.get("note") or [""])[0])
                     self._redirect(with_flash(next_path, msg=f"Note saved for {title}", anchor=f"watch-{watch_id}"))
+                    return
+                if action == "purchased":
+                    purchased = (form.get("purchased") or ["1"])[0] != "0"
+                    update_purchased(watch_id, purchased)
+                    msg = f"Marked {title} as purchased" if purchased else f"Marked {title} as not purchased"
+                    self._redirect(with_flash(next_path, msg=msg, anchor=f"watch-{watch_id}"))
                     return
                 fresh, _event, _deals = check_watch_now(watch_id)
                 price = fresh.get("last_price")
