@@ -1,5 +1,12 @@
+import http.client
 import json
+import os
+import tempfile
+import threading
 import unittest
+import urllib.parse
+from http.server import ThreadingHTTPServer
+from unittest import mock
 
 import app
 
@@ -55,6 +62,308 @@ class ParsingTests(unittest.TestCase):
         tools = app.mcp_dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = {t["name"] for t in tools["result"]["tools"]}
         self.assertEqual(names, {"watchlist_add", "watchlist_list", "watchlist_check", "watchlist_remove"})
+
+
+def _jsonld_page(price: float, title: str = "Sample Widget") -> str:
+    data = {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": title,
+        "offers": {
+            "@type": "Offer",
+            "price": f"{price:.2f}",
+            "priceCurrency": "USD",
+            "availability": "https://schema.org/InStock",
+        },
+    }
+    return '<html><head><script type="application/ld+json">' + json.dumps(data) + "</script></head></html>"
+
+
+def insert_watch(
+    *,
+    title="Sky Team",
+    source="boardgameoracle",
+    ref="sky-team",
+    price=18.99,
+    lowest=18.99,
+    target=20.00,
+    offers=None,
+    notes="",
+    history=None,
+):
+    now = app.iso_now()
+    offers = offers if offers is not None else [
+        {"store": "Other Shop", "price": 18.99, "currency": "USD", "availability": "in_stock", "url": "https://shop.example/p"},
+        {"store": app.LOCAL_STORE_NAME, "price": 20.99, "currency": "USD", "availability": "in_stock", "url": "https://allsystemsgo.games/products/x", "local": True},
+        {"store": "Sold Out Shop", "price": 17.00, "currency": "USD", "availability": "out_of_stock", "url": "https://sold.example/p"},
+    ]
+    hit = 1 if (target is not None and price is not None and price <= target + 1e-9) else 0
+    with app.db() as conn:
+        cur = conn.execute(
+            """INSERT INTO watches
+               (input_url, source, source_ref, source_url, title, currency, target_price,
+                lowest_price, last_price, last_offers, target_hit, last_checked_at,
+                slick_query, slick_terms, last_slick_checked_at, created_at, local_handle, notes)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "https://shop.example/input", source, ref, f"https://shop.example/{ref}",
+                title, "USD", target, lowest, price, json.dumps(offers), hit, now,
+                "sky team", '["sky","team"]', now, now, None, notes,
+            ),
+        )
+        watch_id = int(cur.lastrowid)
+        points = history if history is not None else ([{"price": price, "checked_at": now}] if price is not None else [])
+        for point in points:
+            conn.execute(
+                "INSERT INTO price_history(watch_id, price, checked_at) VALUES (?,?,?)",
+                (watch_id, point["price"], point["checked_at"]),
+            )
+        conn.execute(
+            "INSERT INTO slick_seen(watch_id, item_key, title, url, found_at) VALUES (?,?,?,?,?)",
+            (watch_id, "deal-1", "Sky Team deal $19.99", "https://slickdeals.example/sky-team", now),
+        )
+    return watch_id
+
+
+
+class FeatureTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_db = app.DB_PATH
+        app.DB_PATH = os.path.join(self.tmp.name, "watchlist.db")
+        app.init_db()
+        with app._refresh_lock:
+            app._refresh_state.update(
+                {"running": False, "done": 0, "total": 0, "errors": 0, "current": "", "started_at": None, "finished_at": None}
+            )
+
+    def tearDown(self):
+        with app._refresh_lock:
+            app._refresh_state.update(
+                {"running": False, "done": 0, "total": 0, "errors": 0, "current": "", "started_at": None, "finished_at": None}
+            )
+        app.DB_PATH = self.old_db
+        self.tmp.cleanup()
+
+    def _insert_watch(self, **kwargs):
+        return insert_watch(**kwargs)
+
+    def test_target_note_history_and_undo(self):
+        wid = self._insert_watch(
+            history=[
+                {"price": 22.99, "checked_at": "2026-12-01T10:00:00Z"},
+                {"price": 18.99, "checked_at": "2026-12-16T10:00:00Z"},
+            ],
+            notes="",
+        )
+        self.assertFalse(app.update_target(wid, 15.0)["target_hit"])
+        self.assertTrue(app.update_target(wid, 19.0)["target_hit"])
+        self.assertFalse(app.update_target(wid, None)["target_hit"])
+        self.assertIsNone(app.get_watch(wid)["target_price"])
+        with self.assertRaises(ValueError):
+            app.update_target(wid, -5)
+
+        self.assertEqual(app.update_note(wid, "  Gift for Sam  ")["notes"], "Gift for Sam")
+        with self.assertRaises(ValueError):
+            app.update_note(wid, "x" * 1001)
+
+        token = app.delete_watch(wid)
+        self.assertIsNotNone(token)
+        self.assertIsNone(app.get_watch(wid))
+        self.assertEqual(len(app.list_watches()), 0)
+        new_id, title = app.restore_watch(token)
+        restored = app.get_watch(new_id)
+        self.assertEqual(title, "Sky Team")
+        self.assertEqual(restored["title"], "Sky Team")
+        self.assertEqual(restored["notes"], "Gift for Sam")
+        self.assertIsNone(restored["target_price"])
+        history = app.price_history(new_id)
+        self.assertEqual([p["price"] for p in history], [22.99, 18.99])
+        self.assertEqual(len(app.recent_deals(new_id)), 1)
+        with self.assertRaises(ValueError):
+            app.restore_watch(token)
+
+    def test_refresh_records_history_only_when_price_changes(self):
+        wid = self._insert_watch(
+            title="Sample Widget",
+            source="direct",
+            ref="https://shop.example/p",
+            price=20.00,
+            lowest=20.00,
+            target=15.00,
+            offers=[{"store": "shop.example", "price": 20.00, "currency": "USD", "availability": "in_stock", "url": "https://shop.example/p"}],
+            history=[{"price": 20.00, "checked_at": "2026-01-01T00:00:00Z"}],
+        )
+        with mock.patch.object(app, "MIN_DROP_PERCENT", 0), mock.patch.object(app, "fetch_page_html", return_value=_jsonld_page(18.00)):
+            event = app.refresh_price(wid, raise_errors=True)
+            self.assertEqual(event["reason"], "drop")
+            self.assertEqual(app.get_watch(wid)["last_price"], 18.00)
+            app.refresh_price(wid, raise_errors=True)
+            self.assertEqual([p["price"] for p in app.price_history(wid)], [20.00, 18.00])
+        with mock.patch.object(app, "MIN_DROP_PERCENT", 0), mock.patch.object(app, "fetch_page_html", return_value=_jsonld_page(21.00)):
+            app.refresh_price(wid, raise_errors=True)
+        self.assertEqual([p["price"] for p in app.price_history(wid)], [20.00, 18.00, 21.00])
+        self.assertEqual(app.get_watch(wid)["lowest_price"], 18.00)
+
+    def test_refresh_all_reports_progress_and_errors(self):
+        first = self._insert_watch(title="First", ref="first")
+        second = self._insert_watch(title="Second", ref="second")
+        calls = []
+
+        def fake_check(watch_id):
+            calls.append(watch_id)
+            if watch_id == second:
+                raise RuntimeError("upstream timed out")
+            return app.get_watch(watch_id), None, []
+
+        with mock.patch.object(app, "check_watch_now", side_effect=fake_check):
+            state = app.start_refresh_all()
+            self.assertTrue(state["running"])
+            self.assertEqual(state["total"], 2)
+            for thread in list(threading.enumerate()):
+                if thread.name == "refresh-all":
+                    thread.join(2)
+            final = app.refresh_all_status()
+        self.assertFalse(final["running"])
+        self.assertEqual(final["done"], 2)
+        self.assertEqual(final["errors"], 1)
+        self.assertEqual(set(calls), {first, second})
+
+    def test_page_renders_redesign_controls(self):
+        wid = self._insert_watch(
+            history=[
+                {"price": 22.99, "checked_at": "2026-12-01T10:00:00Z"},
+                {"price": 18.99, "checked_at": "2026-12-16T10:00:00Z"},
+            ],
+            notes="Gift for Sam",
+        )
+        html = app.page_html(message="Saved", undo="undo-token", csrf="tok", next_path="/?tab=hit&sort=gap&msg=old")
+        for needle in (
+            'id="search"', 'data-tab="hit"', 'id="sort"', "Edit target", "Store offers",
+            "Price trail", "Save note", "Target hit", "Local match", "Slickdeals matches",
+            'class="trail-chart"', 'action="/restore/undo-token"', 'data-localmatch="1"',
+            'data-price="18.99"', 'data-gap="1.01"', "Gift for Sam",
+            'href="/app.css"', 'src="/app.js"',
+        ):
+            self.assertIn(needle, html, needle)
+        self.assertIn(f'id="watch-{wid}"', html)
+        self.assertNotIn("msg=old", html)
+        self.assertIn("value=\"/?tab=hit&amp;sort=gap\"", html)
+
+    def test_clean_paths_and_flash_urls(self):
+        self.assertEqual(app.clean_view_path("//evil.example/x"), "/")
+        self.assertEqual(app.clean_view_path("/?q=sky&tab=hit&msg=x&undo=t&add=1"), "/?q=sky&tab=hit")
+        url = app.with_flash("/?q=sky&bad=1", msg="Saved", extra={"undo": "tok"}, anchor="watch-3")
+        parsed = urllib.parse.urlsplit(url)
+        self.assertEqual(parsed.path, "/")
+        self.assertEqual(parsed.fragment, "watch-3")
+        query = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(query["q"], ["sky"])
+        self.assertEqual(query["msg"], ["Saved"])
+        self.assertEqual(query["undo"], ["tok"])
+        self.assertNotIn("bad", query)
+
+
+class HandlerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_db = app.DB_PATH
+        app.DB_PATH = os.path.join(self.tmp.name, "watchlist.db")
+        app.init_db()
+        self.log_patch = mock.patch.object(app.Handler, "log_message", lambda *args, **kwargs: None)
+        self.log_patch.start()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.wid = insert_watch(history=[{"price": 22.99, "checked_at": "2026-12-01T10:00:00Z"}, {"price": 18.99, "checked_at": "2026-12-16T10:00:00Z"}])
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(2)
+        self.log_patch.stop()
+        app.DB_PATH = self.old_db
+        self.tmp.cleanup()
+
+    def _request(self, method, path, data=None, cookie=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Cookie": cookie} if cookie else {}
+        body = None
+        if data is not None:
+            body = urllib.parse.urlencode(data)
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        raw = response.read()
+        headers_out = {k.lower(): v for k, v in response.getheaders()}
+        conn.close()
+        return response.status, headers_out, raw
+
+    def test_static_assets_and_security_headers(self):
+        status, headers, body = self._request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("script-src 'self'", headers["content-security-policy"])
+        self.assertIn("font-src 'self'", headers["content-security-policy"])
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        self.assertTrue(cookie.startswith("wl_csrf="))
+        status, headers, body = self._request("GET", "/app.css")
+        self.assertEqual(status, 200)
+        self.assertIn("text/css", headers["content-type"])
+        self.assertIn(b"Barlow Semi Condensed", body)
+        status, headers, body = self._request("GET", "/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", headers["content-type"])
+        status, headers, body = self._request("GET", "/fonts/barlow-400.woff2")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "font/woff2")
+        status, headers, body = self._request("GET", "/refresh-status")
+        self.assertEqual(status, 200)
+        self.assertIn("running", json.loads(body))
+
+    def test_csrf_and_target_note_delete_undo_roundtrip(self):
+        _, headers, _ = self._request("GET", "/")
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        csrf = cookie.split("=", 1)[1]
+
+        status, _, body = self._request("POST", f"/target/{self.wid}", {"csrf": "wrong", "target_price": "12"}, cookie)
+        self.assertEqual(status, 403)
+        self.assertIn(b"Form expired", body)
+
+        status, headers, _ = self._request(
+            "POST", f"/target/{self.wid}",
+            {"csrf": csrf, "target_price": "15.50", "next": "/?sort=gap&bad=1"}, cookie,
+        )
+        self.assertEqual(status, 303)
+        location = headers["location"]
+        self.assertTrue(location.startswith("/?sort=gap&msg="), location)
+        self.assertTrue(location.endswith(f"#watch-{self.wid}"), location)
+        self.assertNotIn("bad=1", location)
+        self.assertEqual(app.get_watch(self.wid)["target_price"], 15.5)
+        self.assertEqual(app.get_watch(self.wid)["target_hit"], 0)
+
+        status, headers, _ = self._request(
+            "POST", f"/note/{self.wid}",
+            {"csrf": csrf, "note": "Pick up at the shop", "next": "/"}, cookie,
+        )
+        self.assertEqual(status, 303)
+        self.assertIn("msg=Note+saved", headers["location"])
+        self.assertEqual(app.get_watch(self.wid)["notes"], "Pick up at the shop")
+
+        status, headers, _ = self._request("POST", f"/delete/{self.wid}", {"csrf": csrf, "next": "/"}, cookie)
+        self.assertEqual(status, 303)
+        token = urllib.parse.parse_qs(urllib.parse.urlsplit(headers["location"]).query)["undo"][0]
+        self.assertIsNone(app.get_watch(self.wid))
+        status, headers, _ = self._request("POST", f"/restore/{token}", {"csrf": csrf, "next": "/"}, cookie)
+        self.assertEqual(status, 303)
+        self.assertIn("#watch-", headers["location"])
+        self.assertEqual(len(app.list_watches()), 1)
+        self.assertEqual(app.get_watch(app.list_watches()[0]["id"])["notes"], "Pick up at the shop")
+
+        # A malformed action id redirects with an error instead of crashing.
+        status, headers, _ = self._request("POST", "/delete/nope", {"csrf": csrf, "next": "/"}, cookie)
+        self.assertEqual(status, 303)
+        self.assertIn("error=", headers["location"])
 
 
 if __name__ == "__main__":
