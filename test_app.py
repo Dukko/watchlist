@@ -319,7 +319,9 @@ class FeatureTests(unittest.TestCase):
             "Price trail", "Save note", "Target hit", "Local match", "Slickdeals matches",
             'class="trail-chart"', 'action="/restore/undo-token"', 'data-localmatch="1"',
             'data-price="18.99"', 'data-gap="1.01"', "Gift for Sam",
-            'href="/app.css"', 'src="/app.js"', 'href="/favicon.svg"',
+            'href="/app.css"', 'src="/app.js"', 'href="/favicon.svg?v=2"',
+            'href="/favicon-32.png?v=2"', 'href="/favicon.ico?v=2"',
+            'href="/apple-touch-icon.png?v=2"',
             'data-tab="purchased"', "Mark purchased", 'data-purchased="0"',
         ):
             self.assertIn(needle, html, needle)
