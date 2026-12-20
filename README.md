@@ -112,3 +112,16 @@ reverse-proxy access controls.
 ```sh
 python3 -m unittest test_app.py
 ```
+
+## Credits
+- Board Game Oracle (<https://www.boardgameoracle.com>) for board game catalogue and store offers.
+- Degoog (<https://github.com/degoog-org/degoog>) by the degoog-org contributors, AGPL-3.0, used as a separate search service.
+- SeleniumBase Scrapper (<https://github.com/jez500/seleniumbase-scrapper>) by jez500, used as a separate scraper container.
+- Slickdeals (<https://slickdeals.net>) for deal RSS data.
+- Resend (<https://resend.com>) for email delivery.
+- Barlow and Barlow Semi Condensed (<https://github.com/jpt/barlow>), Copyright 2017 The Barlow Project Authors, SIL Open Font License 1.1.
+
+See `THIRD_PARTY_NOTICES.md` and `licenses/OFL-Barlow.txt` for details.
+
+## License
+MIT. See `LICENSE`.
