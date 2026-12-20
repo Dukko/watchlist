@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import hmac
 import html as html_lib
@@ -19,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
@@ -1713,9 +1715,9 @@ def normalized_title(text: str) -> str:
     return " ".join(tokenize(clean_title(text)))
 
 
-def bgo_rpc(method: str, payload: dict) -> dict:
+def bgo_rpc(method: str, payload: dict, *, timeout: int = 25, retries: int = 2) -> dict:
     url = f"{BGO_API}/{method}?input={urllib.parse.quote(json.dumps(payload, separators=(',', ':')))}"
-    text, _ = http_get(url, accept="application/json", timeout=25, retries=2)
+    text, _ = http_get(url, accept="application/json", timeout=timeout, retries=retries)
     data = json.loads(text)
     return data.get("result", {}).get("data", {})
 
@@ -1750,6 +1752,18 @@ def bgo_search(title: str) -> dict | None:
             if best is None or score > best[0]:
                 best = (score, item)
     return best[1] if best else None
+
+
+def bgo_search_candidates(query: str, limit: int = 12) -> list[dict]:
+    query = clean_title(query)
+    if not query:
+        return []
+    data = bgo_rpc("boardgame.list", {"region": "us", "q": query}, timeout=8, retries=0)
+    items = data.get("items") or []
+    return [
+        item for item in items[:limit]
+        if isinstance(item, dict) and item.get("key") and item.get("title")
+    ]
 
 
 def bgo_offers(key: str) -> list[dict]:
@@ -1814,7 +1828,7 @@ def local_fetch_product(handle: str) -> dict | None:
     return None
 
 
-def local_suggest_products(query: str) -> list[dict]:
+def local_suggest_products(query: str, *, timeout_ms: int = 40000, request_timeout: float | None = None) -> list[dict]:
     if not LOCAL_STORE_BASE or not query:
         return []
     params = {
@@ -1824,7 +1838,7 @@ def local_suggest_products(query: str) -> list[dict]:
     }
     url = f"{LOCAL_STORE_BASE}/search/suggest.json?{urllib.parse.urlencode(params)}"
     try:
-        text = fetch_via_scraper(url)
+        text = fetch_via_scraper(url, timeout_ms=timeout_ms, request_timeout=request_timeout)
         data = unwrap_json_response(text)
         products = data.get("resources", {}).get("results", {}).get("products", [])
         return products if isinstance(products, list) else []
@@ -1984,12 +1998,12 @@ DISCOVERY_EXCLUDE_HOSTS = (
 )
 
 
-def degoog_search(query: str) -> list[dict]:
+def degoog_search(query: str, *, timeout: int = 25, retries: int = 1) -> list[dict]:
     if not DEGOOG_URL or not query:
         return []
     url = DEGOOG_URL + "?" + urllib.parse.urlencode({"q": query, "format": "json"})
     try:
-        text, _ = http_get(url, accept="application/json", timeout=25, retries=1)
+        text, _ = http_get(url, accept="application/json", timeout=timeout, retries=retries)
         data = json.loads(text)
         results = data.get("results")
         return results if isinstance(results, list) else []
@@ -2123,6 +2137,232 @@ def discover_store_offers(title: str, primary_url: str, currency: str = "USD") -
             log.debug("Search candidate failed %s: %s", url, exc)
 
     return extras, extra_urls
+
+
+# ---------------------------------------------------------------------------
+# Product name search
+# ---------------------------------------------------------------------------
+
+PRODUCT_SEARCH_MAX = 3
+WEB_PRODUCT_HINTS = (
+    "/products/", "/product/", "/product-detail", "/dp/", "/gp/product/",
+    "/clp/", "/item/", "/items/", "/p/", "/games/", "/game/", "/comics/",
+    "/books/", "/w/", "/shop", "/store", "/collections/", "/catalog/",
+    "/sku/", "/buy/",
+)
+WEB_SEARCH_EXCLUDE_HOSTS = DISCOVERY_EXCLUDE_HOSTS + (
+    "boardgamegeek.", "boardgamearena.", "steampowered.", "apps.apple.",
+    "play.google.", "scribd.", "issuu.",
+)
+_PRODUCT_SEARCH_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_PRODUCT_SEARCH_LOCK = threading.Lock()
+
+
+def _search_tokens(text: str) -> list[str]:
+    return [t for t in tokenize(text) if t not in STOP_WORDS]
+
+
+def title_match_score(query: str, title: str) -> float:
+    q = _search_tokens(query)
+    t = _search_tokens(title)
+    if not q or not t:
+        return 0.0
+    qn = " ".join(q)
+    tn = " ".join(t)
+    if qn == tn:
+        return 1.0
+    matched = 0
+    exact = 0
+    for token in q:
+        if token in t:
+            matched += 1
+            exact += 1
+        elif len(token) >= 3 and any(candidate.startswith(token) for candidate in t):
+            matched += 1
+    if matched:
+        coverage = matched / len(q)
+        containment = matched / len(t)
+        score = 0.55 * coverage + 0.30 * containment + 0.15 * (exact / len(q))
+        if tn.startswith(qn):
+            score += 0.08
+        elif qn in tn:
+            score += 0.04
+        return min(0.99, score)
+    # Tolerate typos when the words are otherwise close.
+    ratio = difflib.SequenceMatcher(None, qn, tn).ratio()
+    return max(0.0, ratio - 0.35) if ratio >= 0.75 else 0.0
+
+
+def _web_title(raw: str) -> str:
+    s = html_lib.unescape(raw or "").strip()
+    s = re.sub(r"^(?:Amazon\.[a-z.]+|Amazon)\s*:\s*", "", s, flags=re.I)
+    s = re.sub(r"\s*[:\-|]\s*Amazon\.com.*$", "", s, flags=re.I)
+    return re.sub(r"\s+", " ", s).strip()[:160]
+
+
+def _web_result_is_product(url: str) -> bool:
+    p = urllib.parse.urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return False
+    host = p.netloc.lower().removeprefix("www.")
+    if any(part in host for part in WEB_SEARCH_EXCLUDE_HOSTS):
+        return False
+    path = p.path.lower()
+    return any(hint in path for hint in WEB_PRODUCT_HINTS) or path.endswith((".html", ".htm"))
+
+
+def _candidate_result(c: dict) -> dict:
+    return {
+        "title": c["title"],
+        "source": c["source"],
+        "source_label": c["source_label"],
+        "store": c.get("store"),
+        "price": c.get("price"),
+        "currency": c.get("currency") or "USD",
+        "url": c["url"],
+        "bgo_key": c.get("bgo_key"),
+        "bgo_slug": c.get("bgo_slug"),
+    }
+
+
+def _product_search_raw(query: str, limit: int = PRODUCT_SEARCH_MAX) -> list[dict]:
+    pool = ThreadPoolExecutor(max_workers=3)
+    futures = {
+        "bgo": pool.submit(bgo_search_candidates, query, 12),
+        "local": pool.submit(local_suggest_products, query, timeout_ms=5000, request_timeout=7),
+        "web": pool.submit(degoog_search, query, timeout=8, retries=0),
+    }
+    fetched: dict[str, list] = {}
+    try:
+        for key, future in futures.items():
+            try:
+                value = future.result(timeout=8)
+                fetched[key] = value if isinstance(value, list) else []
+            except Exception as exc:
+                log.debug("Product search source %s failed for %r: %s", key, query, exc)
+                fetched[key] = []
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    candidates: list[dict] = []
+    for item in fetched.get("bgo", []):
+        if not isinstance(item, dict):
+            continue
+        title = clean_title(str(item.get("title") or ""))
+        key = str(item.get("key") or "").strip()
+        if not title or not key:
+            continue
+        lowest = item.get("lowest_price") if isinstance(item.get("lowest_price"), dict) else {}
+        candidates.append({
+            "title": title,
+            "source": "boardgameoracle",
+            "source_label": "Board Game Oracle",
+            "store": str(lowest.get("merchantShortName") or "") or None,
+            "price": parse_price(lowest.get("price")),
+            "currency": str(lowest.get("currency") or "USD").upper(),
+            "url": bgo_url(item),
+            "bgo_key": key,
+            "bgo_slug": str(item.get("slug") or "game"),
+            "bonus": 0.05,
+        })
+    for product in fetched.get("local", []):
+        if not isinstance(product, dict):
+            continue
+        title = clean_title(str(product.get("title") or ""))
+        handle = str(product.get("handle") or "").strip()
+        if not title or not handle or not LOCAL_STORE_BASE:
+            continue
+        candidates.append({
+            "title": title,
+            "source": "local",
+            "source_label": LOCAL_STORE_NAME,
+            "store": LOCAL_STORE_NAME,
+            "price": parse_price(product.get("price") or product.get("price_min")),
+            "currency": "USD",
+            "url": f"{LOCAL_STORE_BASE}/products/{handle}",
+            "bonus": 0.03,
+        })
+    for result in fetched.get("web", []):
+        if not isinstance(result, dict):
+            continue
+        url = str(result.get("url") or "").strip()
+        if not _web_result_is_product(url):
+            continue
+        title = _web_title(str(result.get("title") or ""))
+        if not title:
+            continue
+        candidates.append({
+            "title": title,
+            "source": "web",
+            "source_label": "Web result",
+            "store": urllib.parse.urlsplit(url).netloc.lower().removeprefix("www."),
+            "price": None,
+            "currency": "USD",
+            "url": normalize_url(url),
+            "bonus": 0.0,
+        })
+
+    scored = []
+    for candidate in candidates:
+        score = title_match_score(query, candidate["title"]) + candidate["bonus"]
+        if score >= 0.35:
+            scored.append((score, candidate))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["source"] != "boardgameoracle", pair[1]["title"]))
+
+    picked: list[dict] = []
+    seen_titles: set[str] = set()
+    seen_urls: set[str] = set()
+    for _score, candidate in scored:
+        norm_title = normalized_title(candidate["title"])
+        norm_url = normalize_url(candidate["url"])
+        if norm_url in seen_urls:
+            continue
+        if candidate["source"] == "web":
+            if normalized_title(clean_title(candidate["title"])) in seen_titles:
+                continue
+        else:
+            if norm_title in seen_titles:
+                continue
+            seen_titles.add(norm_title)
+        seen_urls.add(norm_url)
+        picked.append(_candidate_result(candidate))
+        if len(picked) >= limit:
+            break
+
+    with _PRODUCT_SEARCH_LOCK:
+        if len(_PRODUCT_SEARCH_CACHE) >= 64:
+            _PRODUCT_SEARCH_CACHE.clear()
+        _PRODUCT_SEARCH_CACHE[normalized_title(query)] = (time.time(), picked)
+    return picked
+
+
+def product_search(query: str, limit: int = PRODUCT_SEARCH_MAX) -> list[dict]:
+    query = re.sub(r"\s+", " ", str(query or "")).strip()[:120]
+    if len(query) < 2 or not tokenize(query):
+        return []
+    cache_key = normalized_title(query)
+    cached: list[dict] | None = None
+    with _PRODUCT_SEARCH_LOCK:
+        entry = _PRODUCT_SEARCH_CACHE.get(cache_key)
+        if entry and time.time() - entry[0] < 300:
+            cached = entry[1]
+    if cached is None:
+        cached = _product_search_raw(query, limit)
+    watches = list_watches()
+    bgo_watched = {str(w.get("source_ref") or "") for w in watches if w.get("source") == "boardgameoracle"}
+    url_watched = {
+        normalize_url(str(w.get("source_ref") or w.get("input_url") or ""))
+        for w in watches
+    }
+    out = []
+    for item in cached[:limit]:
+        result = dict(item)
+        result["watched"] = (
+            (bool(result.get("bgo_key")) and str(result["bgo_key"]) in bgo_watched)
+            or normalize_url(str(result.get("url") or "")) in url_watched
+        )
+        out.append(result)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -3821,8 +4061,8 @@ def page_html(
     <input type="hidden" name="csrf" value="{esc(csrf)}">
     <input type="hidden" name="next" value="/" data-next-root>
     <div class="field">
-      <label for="url">Product URL</label>
-      <input id="url" name="url" type="url" required placeholder="https://www.amazon.com/dp/… or a board game shop URL" autocomplete="off" inputmode="url">
+      <label for="url">Product name or URL</label>
+      <input id="url" name="url" type="text" required placeholder="Type a product name, or paste a URL" autocomplete="off" spellcheck="false">
     </div>
     <div class="field">
       <label for="target_price">Target price <span>optional</span></label>
@@ -3830,7 +4070,8 @@ def page_html(
     </div>
     <button class="btn btn-primary" type="submit" data-busy="Adding…">{icon("plus")} Start watching</button>
   </form>
-  <p class="add-help">Board games and Amazon board game links route through Board Game Oracle for Amazon plus 20+ specialist shops. Other stores are read directly. Slickdeals matches are included, and alerts arrive by email.</p>
+  <div class="product-results" id="product-results" hidden aria-live="polite"></div>
+  <p class="add-help">Type a product name and pick one of the top matches, or paste a product URL. Board games route through Board Game Oracle for Amazon plus 20+ specialist shops; other stores are read directly. Slickdeals matches are included, and alerts arrive by email.</p>
 </section>"""
 
     cards_html = "".join(cards)
@@ -4077,6 +4318,15 @@ svg{display:block}
 .target-input span{position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--muted);font-weight:600;font-size:13px}
 .target-input input{padding-left:22px}
 .add-help{margin:10px 0 0;color:var(--muted);font-size:12px;line-height:1.5}
+.product-results{margin-top:12px;display:grid;gap:6px}
+.product-results[hidden]{display:none}
+.product-results-head{margin:0;font:700 11px/1 var(--font-cond);letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+.product-hit{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;padding:9px 10px;border:1px solid var(--line-soft);border-radius:3px;background:var(--paper-2)}
+.product-hit-main{min-width:0}
+.product-hit-title{margin:0;font:700 15px/1.2 var(--font-cond);letter-spacing:.005em;overflow-wrap:anywhere}
+.product-hit-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.3}
+.product-hit-price{font:800 18px/1 var(--font-cond);color:var(--ink);white-space:nowrap}
+.product-hit .btn{flex:none}
 .desk-head{display:flex;align-items:baseline;justify-content:space-between;gap:14px;margin:2px 0 10px}
 .desk-head h1{margin:0;font:800 22px/1 var(--font-cond);letter-spacing:.025em;text-transform:uppercase}
 #result-count{margin:0;color:var(--muted);font-size:12.5px;text-align:right}
@@ -4530,6 +4780,165 @@ JS = r"""(() => {
     }
   });
 
+  // Product name search
+  const addForm = $('#add-form');
+  const resultsBox = $('#product-results');
+  const targetInput = $('#target_price');
+  const csrfInput = addForm ? addForm.querySelector('input[name="csrf"]') : null;
+  let searchTimer = null;
+  let searchSeq = 0;
+  let searchAbort = null;
+  const looksLikeUrl = (value) => /^https?:\/\//i.test((value || '').trim());
+  const formatMoney = (value, currency) => {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '';
+    try { return new Intl.NumberFormat('en-US', { style: 'currency', currency: currency || 'USD' }).format(n); }
+    catch (error) { return `$${n.toFixed(2)}`; }
+  };
+  function resetResults() {
+    if (!resultsBox) return;
+    resultsBox.hidden = true;
+    resultsBox.replaceChildren();
+  }
+  function showResultsMessage(text) {
+    if (!resultsBox) return;
+    resultsBox.hidden = false;
+    const head = document.createElement('p');
+    head.className = 'product-results-head';
+    head.textContent = text;
+    resultsBox.replaceChildren(head);
+  }
+  function renderResults(results) {
+    if (!resultsBox) return;
+    if (!results.length) {
+      showResultsMessage('No likely products found. Paste a product URL instead.');
+      return;
+    }
+    resultsBox.hidden = false;
+    const head = document.createElement('p');
+    head.className = 'product-results-head';
+    head.textContent = 'Top matches';
+    const fragment = document.createDocumentFragment();
+    fragment.appendChild(head);
+    results.forEach((item) => {
+      const form = document.createElement('form');
+      form.method = 'post';
+      form.action = '/add';
+      form.className = 'product-hit';
+      const addHidden = (name, value) => {
+        if (value === null || value === undefined || value === '') return;
+        const input = document.createElement('input');
+        input.type = 'hidden';
+        input.name = name;
+        input.value = String(value);
+        form.appendChild(input);
+      };
+      addHidden('csrf', csrfInput ? csrfInput.value : '');
+      addHidden('next', '/');
+      addHidden('url', item.url);
+      if (item.bgo_key) {
+        addHidden('bgo_key', item.bgo_key);
+        addHidden('bgo_title', item.title);
+        addHidden('bgo_slug', item.bgo_slug);
+      }
+      const main = document.createElement('div');
+      main.className = 'product-hit-main';
+      const title = document.createElement('h3');
+      title.className = 'product-hit-title';
+      title.textContent = item.title;
+      const meta = document.createElement('p');
+      meta.className = 'product-hit-meta';
+      const source = document.createElement('span');
+      source.className = 'tag tag-source';
+      source.textContent = item.source_label || 'Result';
+      meta.appendChild(source);
+      if (item.price !== null && item.price !== undefined) {
+        const price = document.createElement('span');
+        price.className = 'product-hit-price';
+        price.textContent = formatMoney(item.price, item.currency);
+        meta.appendChild(price);
+      }
+      if (item.store) {
+        const store = document.createElement('span');
+        store.textContent = item.store;
+        meta.appendChild(store);
+      }
+      main.appendChild(title);
+      main.appendChild(meta);
+      const button = document.createElement('button');
+      button.type = 'submit';
+      button.className = 'btn btn-primary btn-small';
+      button.textContent = item.watched ? 'Watching' : 'Add';
+      if (item.watched) button.disabled = true;
+      form.appendChild(main);
+      form.appendChild(button);
+      fragment.appendChild(form);
+    });
+    resultsBox.replaceChildren(fragment);
+  }
+  async function runProductSearch(raw) {
+    if (!resultsBox) return;
+    const query = (raw || '').trim();
+    if (searchAbort) searchAbort.abort();
+    if (looksLikeUrl(query) || query.length < 2) {
+      resetResults();
+      return;
+    }
+    const seq = ++searchSeq;
+    searchAbort = new AbortController();
+    showResultsMessage('Searching products…');
+    try {
+      const response = await fetch(`/product-search?q=${encodeURIComponent(query)}`, {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        signal: searchAbort.signal
+      });
+      if (!response.ok) throw new Error('search');
+      const data = await response.json();
+      if (seq !== searchSeq) return;
+      renderResults(Array.isArray(data.results) ? data.results.slice(0, 3) : []);
+    } catch (error) {
+      if (error && error.name === 'AbortError') return;
+      if (seq !== searchSeq) return;
+      showResultsMessage('Search failed. Paste a product URL instead.');
+    }
+  }
+  if (urlInput && resultsBox) {
+    urlInput.addEventListener('input', () => {
+      if (searchTimer) window.clearTimeout(searchTimer);
+      const value = urlInput.value.trim();
+      if (looksLikeUrl(value) || value.length < 2) {
+        if (searchAbort) searchAbort.abort();
+        resetResults();
+        return;
+      }
+      searchTimer = window.setTimeout(() => runProductSearch(value), 350);
+    });
+  }
+  if (resultsBox) {
+    resultsBox.addEventListener('submit', (event) => {
+      const form = event.target;
+      if (!form || !form.classList.contains('product-hit')) return;
+      const target = form.querySelector('input[name="target_price"]');
+      if (target && targetInput) target.value = targetInput.value.trim();
+      const button = form.querySelector('button[type="submit"]');
+      if (button && !button.disabled) {
+        button.textContent = 'Adding…';
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+      }
+    });
+  }
+  if (addForm) {
+    addForm.addEventListener('submit', (event) => {
+      const value = urlInput ? urlInput.value.trim() : '';
+      if (looksLikeUrl(value)) return;
+      event.preventDefault();
+      if (searchTimer) window.clearTimeout(searchTimer);
+      runProductSearch(value);
+    });
+  }
+
   // Focus the target field when its inline editor opens
   $$('details.mini-edit').forEach((details) => {
     details.addEventListener('toggle', () => {
@@ -4551,7 +4960,8 @@ JS = r"""(() => {
 
   // Busy state for form submits (the page navigates, this prevents double posts)
   $$('form').forEach((form) => {
-    form.addEventListener('submit', () => {
+    form.addEventListener('submit', (event) => {
+      if (event.defaultPrevented) return;
       const button = form.querySelector('button[type="submit"]');
       if (!button || button.disabled) return;
       if (button.dataset.busy) button.textContent = button.dataset.busy;
@@ -4716,6 +5126,22 @@ class Handler(BaseHTTPRequestHandler):
                 extra_headers={"Cache-Control": "no-store"},
             )
             return
+        if parsed.path == "/product-search":
+            qs = urllib.parse.parse_qs(parsed.query)
+            q = re.sub(r"\s+", " ", (qs.get("q") or [""])[0]).strip()[:120]
+            results = []
+            if len(q) >= 2:
+                try:
+                    results = product_search(q)
+                except Exception as exc:
+                    log.warning("Product search failed for %r: %s", q, exc)
+            self._send(
+                200,
+                json.dumps({"query": q, "results": results}),
+                "application/json; charset=utf-8",
+                extra_headers={"Cache-Control": "no-store"},
+            )
+            return
         if parsed.path == "/":
             qs = urllib.parse.parse_qs(parsed.query)
             token = csrf_token(self)
@@ -4808,6 +5234,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/add":
             try:
                 url = (form.get("url") or [""])[0]
+                bgo_key = (form.get("bgo_key") or [""])[0].strip()
                 raw_target = (form.get("target_price") or [""])[0].strip()
                 target = None
                 if raw_target:
@@ -4817,7 +5244,24 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Target price must be a number") from exc
                     if target <= 0 or target > 1_000_000:
                         raise ValueError("Target price must be a positive number")
-                watch = add_watch(url, target)
+                if bgo_key:
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", bgo_key):
+                        raise ValueError("Invalid product match")
+                    bgo_title = (form.get("bgo_title") or [""])[0].strip()[:200]
+                    if not bgo_title:
+                        raise ValueError("Invalid product match")
+                    bgo_slug = (form.get("bgo_slug") or ["game"])[0].strip()
+                    if not re.fullmatch(r"[a-z0-9-]{1,100}", bgo_slug):
+                        bgo_slug = "game"
+                    if not url:
+                        url = f"https://www.boardgameoracle.com/boardgame/price/{bgo_key}/{bgo_slug}"
+                    watch = add_watch(
+                        url,
+                        target,
+                        forced_bgo_item={"key": bgo_key, "title": bgo_title, "slug": bgo_slug},
+                    )
+                else:
+                    watch = add_watch(url, target)
                 self._redirect(with_flash("/", msg=f"Watching {watch['title']}", anchor=f"watch-{watch['id']}"))
             except Exception as exc:
                 log.warning("POST /add failed: %s", exc)

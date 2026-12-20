@@ -323,11 +323,85 @@ class FeatureTests(unittest.TestCase):
             'href="/favicon-32.png?v=2"', 'href="/favicon.ico?v=2"',
             'href="/apple-touch-icon.png?v=2"',
             'data-tab="purchased"', "Mark purchased", 'data-purchased="0"',
+            'id="product-results"', "Product name or URL", "Type a product name",
         ):
             self.assertIn(needle, html, needle)
         self.assertIn(f'id="watch-{wid}"', html)
         self.assertNotIn("msg=old", html)
         self.assertIn("value=\"/?tab=hit&amp;sort=gap\"", html)
+
+    def test_product_match_heuristics(self):
+        self.assertEqual(app.title_match_score("wingspan", "Wingspan"), 1.0)
+        self.assertGreater(
+            app.title_match_score("wingspan", "Wingspan"),
+            app.title_match_score("wingspan", "Wingspan Asia"),
+        )
+        self.assertGreater(
+            app.title_match_score("wingspan", "Wingspan Asia"),
+            app.title_match_score("wingspan", "Wyrmspan"),
+        )
+        self.assertGreater(app.title_match_score("wingpsan", "Wingspan"), 0.2)
+        self.assertTrue(app._web_result_is_product("https://www.amazon.com/dp/B07YQ641NQ"))
+        self.assertFalse(app._web_result_is_product("https://en.wikipedia.org/wiki/Wingspan"))
+
+    def test_product_search_ranks_dedupes_and_marks_watched(self):
+        app._PRODUCT_SEARCH_CACHE.clear()
+        self._insert_watch(title="Wingspan", ref="bgo-wing")
+        bgo = [
+            {"key": "bgo-wing", "title": "Wingspan", "slug": "wingspan",
+             "lowest_price": {"price": 55, "currency": "USD", "merchantShortName": "Amazon"}},
+            {"key": "bgo-asia", "title": "Wingspan Asia", "slug": "wingspan-asia",
+             "lowest_price": {"price": 36, "merchantShortName": "Game Nerdz"}},
+            {"key": "bgo-pocket", "title": "Wingspan Pocket", "slug": "wingspan-pocket", "lowest_price": {}},
+        ]
+        local = [
+            {"title": "Wingspan", "handle": "wingspan", "price": "39.99", "available": True},
+            {"title": "Wingspan: Oceania Expansion", "handle": "wingspan-oceania", "price": "29.99", "available": True},
+        ]
+        web = [
+            {"title": "Wingspan – Stonemaier Games", "url": "https://stonemaiergames.com/games/wingspan"},
+            {"title": "Wingspan | BoardGameGeek", "url": "https://boardgamegeek.com/boardgame/266192/wingspan"},
+            {"title": "Unrelated product", "url": "https://example.com/products/unrelated"},
+        ]
+        with (
+            mock.patch.object(app, "bgo_search_candidates", return_value=bgo),
+            mock.patch.object(app, "local_suggest_products", return_value=local),
+            mock.patch.object(app, "degoog_search", return_value=web),
+        ):
+            results = app.product_search("wingspan")
+        self.assertEqual([r["title"] for r in results], ["Wingspan", "Wingspan Asia", "Wingspan Pocket"])
+        self.assertEqual(results[0]["source"], "boardgameoracle")
+        self.assertTrue(results[0]["watched"])
+        self.assertEqual(results[0]["price"], 55.0)
+        self.assertFalse(results[1]["watched"])
+        app._PRODUCT_SEARCH_CACHE.clear()
+
+    def test_product_search_uses_local_and_web_fallbacks(self):
+        app._PRODUCT_SEARCH_CACHE.clear()
+        local = [{"title": "Wingspan", "handle": "wingspan", "price": "39.99", "available": True}]
+        web = []
+        with (
+            mock.patch.object(app, "bgo_search_candidates", return_value=[]),
+            mock.patch.object(app, "local_suggest_products", return_value=local),
+            mock.patch.object(app, "degoog_search", return_value=web),
+        ):
+            results = app.product_search("wingspan")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["source"], "local")
+        self.assertEqual(results[0]["price"], 39.99)
+        self.assertTrue(results[0]["url"].endswith("/products/wingspan"))
+        web = [{"title": "SONOFF Zigbee 3.0 USB Dongle Plus | ZBDongle-E",
+                "url": "https://sonoff.tech/en-us/products/sonoff-zigbee-3-0-usb-dongle-plus-zbdongle-e"}]
+        with (
+            mock.patch.object(app, "bgo_search_candidates", return_value=[]),
+            mock.patch.object(app, "local_suggest_products", return_value=[]),
+            mock.patch.object(app, "degoog_search", return_value=web),
+        ):
+            results = app.product_search("sonoff zigbee dongle")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["source"], "web")
+        self.assertIsNone(results[0]["price"])
+        app._PRODUCT_SEARCH_CACHE.clear()
 
     def test_clean_paths_and_flash_urls(self):
         self.assertEqual(app.clean_view_path("//evil.example/x"), "/")
@@ -378,6 +452,40 @@ class HandlerTests(unittest.TestCase):
         headers_out = {k.lower(): v for k, v in response.getheaders()}
         conn.close()
         return response.status, headers_out, raw
+
+    def test_product_search_endpoint_and_bgo_add(self):
+        results = [{"title": "Wingspan", "bgo_key": "K1", "source": "boardgameoracle"}]
+        with mock.patch.object(app, "product_search", return_value=results) as search:
+            status, headers, body = self._request("GET", "/product-search?q=wingspan")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"query": "wingspan", "results": results})
+        search.assert_called_once_with("wingspan")
+
+        _, headers, _ = self._request("GET", "/")
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        csrf = cookie.split("=", 1)[1]
+        with mock.patch.object(app, "add_watch", return_value={"id": 9, "title": "Wingspan"}) as add:
+            status, headers, _ = self._request(
+                "POST", "/add",
+                {"csrf": csrf, "url": "https://www.boardgameoracle.com/boardgame/price/K1/wingspan",
+                 "bgo_key": "K1", "bgo_title": "Wingspan", "bgo_slug": "wingspan", "next": "/"},
+                cookie,
+            )
+        self.assertEqual(status, 303)
+        self.assertIn("Watching+Wingspan", headers["location"])
+        add.assert_called_once_with(
+            "https://www.boardgameoracle.com/boardgame/price/K1/wingspan",
+            None,
+            forced_bgo_item={"key": "K1", "title": "Wingspan", "slug": "wingspan"},
+        )
+        status, headers, _ = self._request(
+            "POST", "/add",
+            {"csrf": csrf, "url": "https://www.boardgameoracle.com/boardgame/price/K1/wingspan",
+             "bgo_key": "../bad", "bgo_title": "Wingspan", "next": "/"},
+            cookie,
+        )
+        self.assertEqual(status, 303)
+        self.assertIn("error=", headers["location"])
 
     def test_static_assets_and_security_headers(self):
         status, headers, body = self._request("GET", "/")

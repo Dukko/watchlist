@@ -1,5 +1,5 @@
 # Watchlist
-One product URL in, one email stream out.
+One product URL or product name in, one email stream out.
 
 - Board games (and Amazon board game URLs) route through Board Game Oracle, which
   already aggregates Amazon US plus 20+ board game shops. One poll covers all
@@ -25,6 +25,9 @@ Set the deployment URL and access controls in `.env`. The app can sit behind
 your own auth proxy.
 
 ## Web app
+- The add panel also takes a product name: it searches Board Game Oracle,
+  All Systems Go Games and the web in parallel, ranks title matches
+  heuristically, and shows the top 3 likely products to add in one click.
 - Priority shelf strips put target hits first, then local-store matches and the
   closest target gaps.
 - Search, status tabs (target hit, local store, Slickdeals matches, needs
